@@ -482,3 +482,100 @@ fn inspect_pmtiles_collects_layer_list() {
     assert_eq!(layers[1].property_key_count, 2);
     assert_eq!(layers[1].property_value_count, 2);
 }
+
+fn mlt_archive(path: &Path, bytes: &[u8]) {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let directory = encode_directory(&[Entry {
+        tile_id: 1,
+        offset: 0,
+        length: bytes.len() as u32,
+        run_length: 4,
+    }])
+    .unwrap();
+    let mut header = build_header(directory.len() as u64, bytes.len() as u64, 1, 1, 1);
+    header.tile_type = 6;
+    header.n_addressed_tiles = 4;
+    let mut file = File::create(path).unwrap();
+    write_header(&file, &header).unwrap();
+    file.write_all(&directory).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+#[test]
+fn inspect_mlt_layers_and_filtered_tile() {
+    // Tag 01, layer "poi", one point (1,2) with unsigned rank=7.
+    let mut tile = vec![
+        0, 1, 3, b'p', b'o', b'i', 128, 32, 2, 4, 18, 4, b'r', b'a', b'n', b'k', 2, 0x30, 2, 1, 1,
+        0, 0x13, 0x42, 2, 2, 2, 4, 0x10, 2, 1, 1, 7,
+    ];
+    tile[0] = (tile.len() - 1) as u8;
+    let mut other = tile.clone();
+    other[3..6].copy_from_slice(b"bus");
+    tile.extend(other);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.pmtiles");
+    mlt_archive(&path, &tile);
+    let options = InspectOptions {
+        include_layer_list: true,
+        summary: true,
+        tile: Some(vt_optimizer::mbtiles::TileCoord {
+            zoom: 1,
+            x: 1,
+            y: 0,
+        }),
+        layers: vec!["poi".into()],
+        ..Default::default()
+    };
+    let unfiltered = InspectOptions {
+        layers: vec![],
+        ..options.clone()
+    };
+    let report = inspect_pmtiles_with_options(&path, &unfiltered).unwrap();
+    assert_eq!(report.file_layers.len(), 2);
+    let all = report.tile_summary.unwrap();
+    assert_eq!(
+        (
+            all.total_features,
+            all.property_key_count,
+            all.property_value_count
+        ),
+        (2, 1, 1)
+    );
+    let report = inspect_pmtiles_with_options(&path, &options).unwrap();
+    assert_eq!(report.file_layers.len(), 1);
+    let layer = &report.file_layers[0];
+    assert_eq!(layer.name, "poi");
+    assert_eq!(
+        (
+            layer.feature_count,
+            layer.vertex_count,
+            layer.property_key_count,
+            layer.property_value_count
+        ),
+        (4, 4, 1, 1)
+    );
+    let summary = report.tile_summary.unwrap();
+    assert_eq!(
+        (
+            summary.layer_count,
+            summary.total_features,
+            summary.vertex_count
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(summary.layers[0].name, "poi");
+    assert_eq!(summary.layers[0].property_keys, ["rank"]);
+}
+
+#[test]
+fn inspect_invalid_mlt_reports_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid.pmtiles");
+    mlt_archive(&path, &[32, 1]);
+    let options = InspectOptions {
+        include_layer_list: true,
+        ..Default::default()
+    };
+    let err = inspect_pmtiles_with_options(&path, &options).unwrap_err();
+    assert!(err.to_string().contains("MLT"), "{err}");
+}

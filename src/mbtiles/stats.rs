@@ -108,11 +108,10 @@ pub struct TileSummary {
 }
 
 pub fn finalize_stats(stats: &mut MbtilesStats) {
-    if stats.tile_count == 0 {
-        stats.avg_bytes = 0;
-    } else {
-        stats.avg_bytes = stats.total_bytes / stats.tile_count;
-    }
+    stats.avg_bytes = stats
+        .total_bytes
+        .checked_div(stats.tile_count)
+        .unwrap_or_default();
 }
 
 #[derive(Debug, Default, Serialize)]

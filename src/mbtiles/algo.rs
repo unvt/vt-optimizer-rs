@@ -30,7 +30,7 @@ pub fn histogram_bucket_index(
     Some(bucket)
 }
 
-pub fn count_vertices(geometry: &geo_types::Geometry<f32>) -> usize {
+pub fn count_vertices<T: geo_types::CoordNum>(geometry: &Geometry<T>) -> usize {
     match geometry {
         geo_types::Geometry::Point(_) => 1,
         geo_types::Geometry::MultiPoint(points) => points.len(),
@@ -86,7 +86,7 @@ pub fn encode_linestring(encoder: &mut GeomEncoder<f32>, line: &LineString<f32>)
     Ok(())
 }
 
-pub fn ring_coords(line: &LineString<f32>) -> &[geo_types::Coord<f32>] {
+pub fn ring_coords<T: geo_types::CoordNum>(line: &LineString<T>) -> &[Coord<T>] {
     let coords = line.0.as_slice();
     if coords.len() > 1 && coords.first() == coords.last() {
         &coords[..coords.len() - 1]
@@ -203,10 +203,10 @@ pub fn encode_geometry(geometry: &Geometry<f32>) -> Result<GeomData> {
         }
         Geometry::Triangle(tri) => {
             let exterior = LineString::from(vec![
-                (tri.0.x, tri.0.y),
-                (tri.1.x, tri.1.y),
-                (tri.2.x, tri.2.y),
-                (tri.0.x, tri.0.y),
+                (tri.v1().x, tri.v1().y),
+                (tri.v2().x, tri.v2().y),
+                (tri.v3().x, tri.v3().y),
+                (tri.v1().x, tri.v1().y),
             ]);
             let polygon = Polygon::new(exterior, Vec::new());
             encode_geometry(&Geometry::Polygon(polygon))
@@ -446,11 +446,7 @@ pub fn build_histogram_from_sizes(
         };
         accum_count += counts[i];
         accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
+        let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
         let pct_tiles = if total_tiles_used == 0 {
             0.0
         } else {

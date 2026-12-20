@@ -18,8 +18,8 @@ use vt_optimizer::output::{
     pad_right, resolve_output_format,
 };
 use vt_optimizer::pmtiles::{
-    inspect_pmtiles_with_options, mbtiles_to_pmtiles, pmtiles_to_mbtiles, prune_pmtiles_layer_only,
-    simplify_pmtiles_tile,
+    inspect_pmtiles_with_options, mbtiles_to_pmtiles, pmtiles_to_mbtiles,
+    prune_pmtiles_with_options, simplify_pmtiles_tile,
 };
 use vt_optimizer::style::read_style;
 
@@ -781,12 +781,13 @@ fn run_optimize(args: vt_optimizer::cli::OptimizeArgs) -> Result<()> {
             if emit_logs {
                 println!("- Processing tiles");
             }
-            let stats = prune_pmtiles_layer_only(
+            let stats = prune_pmtiles_with_options(
                 &args.input,
                 &output_path,
                 &style,
                 apply_filters,
                 args.unknown_filter == vt_optimizer::cli::UnknownFilterMode::Keep,
+                args.drop_empty_tiles,
             )?;
             if emit_logs {
                 println!("- Writing output file to {}", output_path.display());

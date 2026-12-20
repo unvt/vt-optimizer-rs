@@ -4,7 +4,12 @@ use anyhow::Result;
 use mlt_core::{Decoder, LendingIterator, ParsedLayer, Parser, PropValueRef};
 
 use super::LayerAccum;
-use crate::mbtiles::count_vertices;
+use crate::{
+    mbtiles::{PruneStats, count_vertices},
+    style::{FilterResult, MapboxStyle},
+};
+use mlt_core::encoder::{EncoderConfig, Profile};
+use varint_rs::VarintReader;
 
 pub(super) fn accumulate(
     map: &mut BTreeMap<String, LayerAccum>,
@@ -44,5 +49,88 @@ fn value_text(value: PropValueRef<'_>) -> String {
         PropValueRef::F32(v) => v.to_string(),
         PropValueRef::F64(v) => v.to_string(),
         PropValueRef::Str(v) => v.to_string(),
+    }
+}
+
+pub(super) struct Pruner<'a> {
+    pub style: &'a MapboxStyle,
+    pub apply_filters: bool,
+    pub keep_unknown: bool,
+    pub retained: std::collections::HashSet<String>,
+}
+
+impl Pruner<'_> {
+    pub fn prune(&mut self, payload: &[u8], zoom: u8, stats: &mut PruneStats) -> Result<Vec<u8>> {
+        let mut result = Vec::new();
+        let mut decoder = Decoder::default();
+        let mut remaining = payload;
+        for raw in Parser::default().parse_layers(payload)? {
+            // Preserve the original length prefix, dictionaries and streams for intact layers.
+            let before = remaining;
+            let len = remaining.read_u32_varint()? as usize;
+            remaining = remaining
+                .get(len..)
+                .ok_or_else(|| anyhow::anyhow!("truncated MLT layer"))?;
+            let original = &before[..before.len() - remaining.len()];
+            let ParsedLayer::Tag01(layer) = raw.decode_all(&mut decoder)? else {
+                anyhow::bail!("unsupported MLT layer tag");
+            };
+            let name = layer.name();
+            let count = layer.feature_count();
+            if count == 0 || !self.style.is_layer_visible_on_zoom(name, zoom) {
+                stats.record_removed_layer(name, zoom);
+                stats.record_removed_features(zoom, count as u64);
+                continue;
+            }
+            if self.apply_filters && self.style.needs_filter(name, zoom) {
+                let mut keep = Vec::with_capacity(count);
+                let mut features = layer.iter_features();
+                while let Some(feature) = features.next() {
+                    let feature = feature?;
+                    keep.push(
+                        match self.style.evaluate_feature(
+                            name,
+                            zoom,
+                            &feature,
+                            &mut stats.unknown_filters,
+                        ) {
+                            FilterResult::True => true,
+                            FilterResult::False => false,
+                            FilterResult::Unknown => {
+                                stats.record_unknown_layer(name);
+                                self.keep_unknown
+                            }
+                        },
+                    );
+                }
+                drop(features);
+                let removed = keep.iter().filter(|&&v| !v).count();
+                stats.record_removed_features(zoom, removed as u64);
+                if removed == count {
+                    stats.record_removed_layer(name, zoom);
+                    continue;
+                }
+                if removed > 0 {
+                    let tile = layer.into_tile(&mut decoder)?;
+                    let mut builder = tile.builder_like();
+                    builder.add_properties_like(&tile)?;
+                    for (feature, keep) in tile.features().iter().zip(keep) {
+                        if keep {
+                            builder.push_feature(feature.clone())?;
+                        }
+                    }
+                    result.extend(
+                        builder
+                            .finish()
+                            .encode(EncoderConfig::from_profile(Profile::FastEncoding))?,
+                    );
+                    self.retained.insert(name.to_owned());
+                    continue;
+                }
+            }
+            self.retained.insert(name.to_owned());
+            result.extend_from_slice(original);
+        }
+        Ok(result)
     }
 }

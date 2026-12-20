@@ -579,3 +579,183 @@ fn inspect_invalid_mlt_reports_format() {
     let err = inspect_pmtiles_with_options(&path, &options).unwrap_err();
     assert!(err.to_string().contains("MLT"), "{err}");
 }
+
+#[test]
+fn optimize_mlt_keeps_wire_format_and_filters_features() {
+    use mlt_core::{Decoder, Parser};
+    use vt_optimizer::pmtiles::{read_directory_section, read_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    // Two points with rank 7 and 8, IDs 41 and 42, extent 8192.
+    let mut layer = vec![
+        0, 1, 3, b'p', b'o', b'i', 128, 64, 3, 0, 4, 18, 4, b'r', b'a', b'n', b'k', 0x10, 2, 2, 2,
+        41, 42, 2, 0x30, 2, 2, 2, 0, 0, 0x13, 0x42, 4, 4, 2, 4, 4, 4, 0x10, 2, 2, 2, 7, 8,
+    ];
+    layer[0] = (layer.len() - 1) as u8;
+    let mut tile = layer.clone();
+    let mut hidden = layer.clone();
+    hidden[3..6].copy_from_slice(b"bus");
+    tile.extend(hidden);
+    mlt_archive(&input, &tile);
+    fs::write(&json,r#"{"layers":[{"source":"osm","source-layer":"poi","filter":["all",["==","$type","Point"],["==",["get","rank"],8]]},{"source":"osm","source-layer":"bus","minzoom":2}]}"#).unwrap();
+    let style = read_style(&json).unwrap();
+    for filter in [false, true] {
+        let stats = prune_pmtiles_layer_only(&input, &output, &style, filter, true).unwrap();
+        assert_eq!(
+            stats.removed_features_by_zoom[&1],
+            if filter { 12 } else { 8 }
+        );
+        let mut f = File::open(&output).unwrap();
+        let h = read_header(&f).unwrap();
+        assert_eq!(
+            (h.tile_type, h.tile_compression, h.n_addressed_tiles),
+            (6, 1, 4)
+        );
+        let entries = read_directory_section(&f, &h, h.root_offset, h.root_length).unwrap();
+        assert_eq!(entries[0].run_length, 4);
+        f.seek(SeekFrom::Start(h.data_offset)).unwrap();
+        let mut bytes = vec![0; entries[0].length as usize];
+        f.read_exact(&mut bytes).unwrap();
+        if !filter {
+            assert_eq!(bytes, layer);
+            continue;
+        }
+        let mut layers = Parser::default().parse_layers(&bytes).unwrap();
+        assert_eq!(layers.len(), 1);
+        let l = layers
+            .pop()
+            .unwrap()
+            .into_tile(&mut Decoder::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.extent().get(), 8192);
+        assert_eq!(l.feature_count(), 1);
+        assert_eq!(l.features()[0].id(), Some(42));
+        assert_eq!(
+            l.features()[0].properties(),
+            &[mlt_core::PropValue::U32(Some(8))]
+        );
+        assert_eq!(
+            l.features()[0].geometry(),
+            &geo_types::Geometry::Point(geo_types::Point::new(3, 4))
+        );
+    }
+}
+
+#[test]
+fn optimize_mlt_unknown_filter_keep_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi","filter":["==","missing",1]}]}"#,
+    )
+    .unwrap();
+    let style = read_style(&json).unwrap();
+    for keep in [true, false] {
+        let stats = prune_pmtiles_layer_only(&input, &output, &style, true, keep).unwrap();
+        assert_eq!(stats.unknown_filters, 4);
+        let r = inspect_pmtiles_with_options(
+            &output,
+            &InspectOptions {
+                include_layer_list: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r.file_layers.len(), usize::from(keep));
+    }
+}
+
+#[test]
+fn optimize_mlt_derives_zoom_range_from_retained_tiles() {
+    use vt_optimizer::pmtiles::{read_header, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    let f = File::options().read(true).write(true).open(&input).unwrap();
+    let mut h = read_header(&f).unwrap();
+    h.min_zoom = 0;
+    h.max_zoom = 14;
+    write_header(&f, &h).unwrap();
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi"}]}"#,
+    )
+    .unwrap();
+    prune_pmtiles_layer_only(&input, &output, &read_style(&json).unwrap(), false, true).unwrap();
+    let h = read_header(&File::open(output).unwrap()).unwrap();
+    assert_eq!((h.min_zoom, h.max_zoom), (1, 1));
+}
+
+#[test]
+fn optimize_mlt_cli_drops_empty_zoom_in_shared_run() {
+    use vt_optimizer::pmtiles::{Entry, encode_directory, read_header, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    let mut f = File::options().read(true).write(true).open(&input).unwrap();
+    let mut h = read_header(&f).unwrap();
+    h.min_zoom = 0;
+    write_header(&f, &h).unwrap();
+    f.write_all(
+        &encode_directory(&[Entry {
+            tile_id: 0,
+            run_length: 4,
+            length: 22,
+            offset: 0,
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi","minzoom":1}]}"#,
+    )
+    .unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .current_dir(dir.path())
+        .args([
+            "optimize",
+            "input.pmtiles",
+            "--output",
+            "result.pmtiles",
+            "--style",
+            "style.json",
+            "--drop-empty-tiles",
+            "--report-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let h = read_header(&File::open(dir.path().join("result.pmtiles")).unwrap()).unwrap();
+    assert_eq!((h.min_zoom, h.max_zoom, h.n_addressed_tiles), (1, 1, 3));
+}

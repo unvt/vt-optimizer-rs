@@ -226,7 +226,7 @@ pub fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<
                 .context("decode gzip metadata")?;
             Ok(decoded)
         }
-        2 => {
+        2 | 3 => {
             let mut decoder = Decompressor::new(data.as_slice(), 4096);
             let mut decoded = Vec::new();
             decoder
@@ -274,7 +274,7 @@ pub fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<
     match tile_compression {
         0 => Ok(data.to_vec()),
         1 => Ok(data.to_vec()),
-        2 => {
+        2 | 3 => {
             let mut decoder = Decompressor::new(data, 4096);
             let mut decoded = Vec::new();
             decoder
@@ -1210,12 +1210,39 @@ pub fn prune_pmtiles_layer_only(
     apply_filters: bool,
     keep_unknown_filters: bool,
 ) -> Result<PruneStats> {
+    prune_pmtiles_with_options(
+        input,
+        output,
+        style,
+        apply_filters,
+        keep_unknown_filters,
+        false,
+    )
+}
+
+pub fn prune_pmtiles_with_options(
+    input: &Path,
+    output: &Path,
+    style: &crate::style::MapboxStyle,
+    apply_filters: bool,
+    keep_unknown_filters: bool,
+    drop_empty_tiles: bool,
+) -> Result<PruneStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
     let header = read_header(&file).context("read header")?;
+    if header.tile_type == TILE_TYPE_MLT {
+        let pruner = super::mlt::Pruner {
+            style,
+            apply_filters,
+            keep_unknown: keep_unknown_filters,
+            retained: HashSet::new(),
+        };
+        return super::optimize_mlt::write(&file, header, output, pruner, drop_empty_tiles);
+    }
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
 

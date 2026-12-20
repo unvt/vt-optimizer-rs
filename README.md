@@ -23,7 +23,7 @@ Download a prebuilt binary from GitHub Releases and put it on your PATH:
 - Get the latest release artifact from [Releases](https://github.com/yuiseki/vt-optimizer-rs/releases).
 - Extract the archive and move `vt-optimizer` (or `vt-optimizer.exe`) into a directory on your PATH.
 
-Or build from source:
+Or build from source with Rust 1.98 or newer and `protoc`:
 
 ```bash
 cargo build --release
@@ -46,6 +46,17 @@ This project ships a `vt-optimizer` CLI. It supports both the modern subcommands
 If you want vt-optimizer-style usage, see the Legacy section first.
 
 ### Inspect
+
+PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
+are detected automatically. Use `--include-layer-list` to decode selected
+tiles and aggregate feature, vertex and distinct property counts. Use
+`--tile z/x/y --summary` for a single XYZ tile. MLT support is limited to
+PMTiles inspection. Optimization and simplification require MVT.
+
+```bash
+vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
+vt-optimizer inspect asakusa-mlt.pmtiles --tile 14/14554/6449 --summary --layers buildings --report-format json
+```
 
 ```bash
 # basic summary

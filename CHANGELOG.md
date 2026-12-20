@@ -9,9 +9,11 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 ## [Unreleased]
 
 ### Added
+- Inspect MLT layers in PMTiles v3 and show individual PMTiles tile summaries for MVT and MLT.
 - Add before/after metrics to optimize reports (tile size, file size, features, vertices).
 
 ### Changed
+- Require Rust 1.98 or newer to build with the MLT decoder.
 - Add colored headings/labels and before/after deltas to optimize text summary.
 
 ### Fixed

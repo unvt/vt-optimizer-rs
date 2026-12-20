@@ -1,7 +1,7 @@
 use crate::mbtiles::{
-    HistogramBucket, InspectOptions, MbtilesReport, MbtilesZoomStats, PruneStats, TileListOptions,
-    TileSort, TopTile, ZoomHistogram, count_vertices, encode_tile_payload, format_property_value,
-    prune_tile_layers, simplify_tile_payload,
+    HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, count_vertices,
+    encode_tile_payload, format_property_value, prune_tile_layers, simplify_tile_payload,
 };
 use crate::pmtiles::{
     LayerAccum, StatAccum,
@@ -474,11 +474,7 @@ pub fn build_histogram_from_entries(
         };
         accum_count += counts[i];
         accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
+        let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
         let pct_tiles = if total_tiles_used == 0 {
             0.0
         } else {
@@ -624,11 +620,7 @@ pub fn build_zoom_histograms_from_entries(
             };
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
-            let running_avg = if accum_count == 0 {
-                0
-            } else {
-                accum_bytes / accum_count
-            };
+            let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
             let pct_tiles = if accum.used_tiles == 0 {
                 0.0
             } else {
@@ -747,10 +739,9 @@ pub fn collect_top_tiles_from_entries(
                     let list_options = list_options.expect("list options");
                     if bucket_tiles.len() > list_options.limit {
                         if list_options.sort == TileSort::Size {
-                            bucket_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                            bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
                         } else {
-                            bucket_tiles
-                                .sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                            bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
                         }
                         bucket_tiles.truncate(list_options.limit);
                     }
@@ -763,9 +754,44 @@ pub fn collect_top_tiles_from_entries(
         .into_iter()
         .map(|Reverse((bytes, zoom, x, y))| TopTile { zoom, x, y, bytes })
         .collect::<Vec<_>>();
-    top_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    top_tiles.sort_by_key(|tile| Reverse(tile.bytes));
 
     Ok((top_tiles, bucket_tiles))
+}
+
+const TILE_TYPE_MLT: u8 = 0x06;
+
+fn accumulate_layers(
+    map: &mut BTreeMap<String, LayerAccum>,
+    tile_type: u8,
+    payload: Vec<u8>,
+    selected: u64,
+) -> Result<()> {
+    if tile_type == TILE_TYPE_MLT {
+        return super::mlt::accumulate(map, &payload, selected).context("decode MLT tile");
+    }
+    let reader =
+        Reader::new(payload).map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
+    let layers = reader
+        .get_layer_metadata()
+        .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
+    for layer in layers {
+        let entry = map.entry(layer.name.clone()).or_default();
+        entry.feature_count += (layer.feature_count as u64) * selected;
+        let features = reader
+            .get_features(layer.layer_index)
+            .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
+        for feature in features {
+            entry.vertex_count += (count_vertices(&feature.geometry) as u64) * selected;
+            if let Some(props) = feature.properties {
+                for (key, value) in props {
+                    entry.property_keys.insert(key.clone());
+                    entry.property_values.insert(format_property_value(&value));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn build_file_layer_list_pmtiles(
@@ -823,27 +849,7 @@ pub fn build_file_layer_list_pmtiles(
                 .context("seek tile data")?;
             file.read_exact(&mut data).context("read tile data")?;
             let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
-            let reader =
-                Reader::new(payload).map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-            let layers = reader
-                .get_layer_metadata()
-                .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-            for layer in layers {
-                let entry = map.entry(layer.name.clone()).or_default();
-                entry.feature_count += (layer.feature_count as u64) * selected;
-                let features = reader
-                    .get_features(layer.layer_index)
-                    .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-                for feature in features {
-                    entry.vertex_count += (count_vertices(&feature.geometry) as u64) * selected;
-                    if let Some(props) = feature.properties {
-                        for (key, value) in props {
-                            entry.property_keys.insert(key.clone());
-                            entry.property_values.insert(format_property_value(&value));
-                        }
-                    }
-                }
-            }
+            accumulate_layers(&mut map, header.tile_type, payload, selected)?;
         }
     }
 
@@ -877,6 +883,93 @@ pub fn ensure_mbtiles_path(path: &Path) -> Result<()> {
     } else {
         anyhow::bail!("only .mbtiles paths are supported");
     }
+}
+
+fn read_target_tile(
+    mut file: &File,
+    header: &Header,
+    mut entries: Vec<Entry>,
+    coord: TileCoord,
+) -> Result<(u64, Vec<u8>)> {
+    anyhow::ensure!(
+        coord.zoom <= 31 && coord.x < (1u32 << coord.zoom) && coord.y < (1u32 << coord.zoom),
+        "invalid tile coordinates"
+    );
+    let id = tile_id_from_xyz(coord.zoom, coord.x, coord.y);
+    // PMTiles v3 directories are sorted by the first tile ID in each range.
+    for _ in 0..4 {
+        let end = entries.partition_point(|e| e.tile_id <= id);
+        let Some(entry) = entries[..end].last() else {
+            break;
+        };
+        if entry.run_length == 0 {
+            entries = read_directory_section(
+                file,
+                header,
+                header.leaf_offset + entry.offset,
+                entry.length.into(),
+            )?;
+        } else if id - entry.tile_id < u64::from(entry.run_length) {
+            let mut data = vec![0; entry.length as usize];
+            file.seek(SeekFrom::Start(header.data_offset + entry.offset))?;
+            file.read_exact(&mut data).context("read tile data")?;
+            return Ok((id, data));
+        } else {
+            break;
+        }
+    }
+    anyhow::bail!(
+        "tile not found: z={} x={} y={}",
+        coord.zoom,
+        coord.x,
+        coord.y
+    )
+}
+
+fn inspect_tile(
+    file: &File,
+    header: &Header,
+    entries: Vec<Entry>,
+    options: &InspectOptions,
+) -> Result<TileSummary> {
+    let coord = options.tile.context("tile summary requires coordinates")?;
+    let (_, data) = read_target_tile(file, header, entries, coord)?;
+    let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
+    let mut map = BTreeMap::new();
+    accumulate_layers(&mut map, header.tile_type, payload, 1)?;
+    let mut keys = HashSet::new();
+    let mut values = HashSet::new();
+    let mut layers = Vec::new();
+    for (name, layer) in map {
+        if !options.layers.is_empty() && !options.layers.contains(&name) {
+            continue;
+        }
+        let mut property_keys: Vec<_> = layer.property_keys.into_iter().collect();
+        property_keys.sort();
+        keys.extend(property_keys.iter().cloned());
+        let property_value_count = layer.property_values.len();
+        values.extend(layer.property_values);
+        layers.push(LayerSummary {
+            name,
+            feature_count: layer.feature_count as usize,
+            vertex_count: layer.vertex_count,
+            property_key_count: property_keys.len(),
+            property_keys,
+            property_value_count,
+        });
+    }
+    Ok(TileSummary {
+        zoom: coord.zoom,
+        x: coord.x,
+        y: coord.y,
+        tile_bytes: data.len() as u64,
+        layer_count: layers.len(),
+        total_features: layers.iter().map(|l| l.feature_count).sum(),
+        vertex_count: layers.iter().map(|l| l.vertex_count).sum(),
+        property_key_count: keys.len(),
+        property_value_count: values.len(),
+        layers,
+    })
 }
 
 pub fn inspect_pmtiles_with_options(
@@ -1101,7 +1194,10 @@ pub fn inspect_pmtiles_with_options(
         top_tiles,
         bucket_count,
         bucket_tiles,
-        tile_summary: None,
+        tile_summary: options
+            .summary
+            .then(|| inspect_tile(&file, &header, root_entries, options))
+            .transpose()?,
         recommended_buckets,
         top_tile_summaries: Vec::new(),
     })
@@ -1172,7 +1268,7 @@ pub fn prune_pmtiles_layer_only(
         }
     }
 
-    tiles.sort_by(|a, b| a.0.cmp(&b.0));
+    tiles.sort_by_key(|a| a.0);
     let mut entries = Vec::with_capacity(tiles.len());
     let mut data_section = Vec::new();
     for (tile_id, data) in tiles.iter() {
@@ -1248,47 +1344,7 @@ pub fn simplify_pmtiles_tile(
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
     let metadata = read_metadata_section(&file, &header)?;
 
-    let target_id = tile_id_from_xyz(coord.zoom, coord.x, coord.y);
-    let mut data: Option<Vec<u8>> = None;
-
-    let mut stack = vec![root_entries];
-    let mut file = file;
-    'search: while let Some(entries) = stack.pop() {
-        for entry in entries {
-            if entry.run_length == 0 {
-                if entry.length == 0 {
-                    continue;
-                }
-                let leaf_offset = header.leaf_offset + entry.offset;
-                let leaf_entries =
-                    read_directory_section(&file, &header, leaf_offset, entry.length as u64)?;
-                stack.push(leaf_entries);
-                continue;
-            }
-            let run = entry.run_length.max(1);
-            let end = entry.tile_id + run as u64;
-            if target_id < entry.tile_id || target_id >= end {
-                continue;
-            }
-            let data_offset = header.data_offset + entry.offset;
-            let mut buf = vec![0u8; entry.length as usize];
-            file.seek(SeekFrom::Start(data_offset))
-                .context("seek tile")?;
-            file.read_exact(&mut buf).context("read tile data")?;
-            data = Some(buf);
-            break 'search;
-        }
-    }
-
-    let Some(data) = data else {
-        anyhow::bail!(
-            "tile not found: z={} x={} y={}",
-            coord.zoom,
-            coord.x,
-            coord.y
-        );
-    };
-
+    let (target_id, data) = read_target_tile(&file, &header, root_entries, coord)?;
     let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
     let keep_layers: HashSet<String> = layers.iter().cloned().collect();
     let (filtered, stats) = simplify_tile_payload(&payload, &keep_layers, tolerance)?;
@@ -1375,7 +1431,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         tiles.push((tile_id, data));
     }
 
-    tiles.sort_by(|a, b| a.0.cmp(&b.0));
+    tiles.sort_by_key(|a| a.0);
 
     let mut entries = Vec::with_capacity(tiles.len());
     let mut data_section = Vec::new();

@@ -425,11 +425,7 @@ fn build_histogram(
         };
         accum_count += counts[i];
         accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
+        let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
         let pct_tiles = if total_tiles_used == 0 {
             0.0
         } else {
@@ -684,11 +680,7 @@ fn build_zoom_histograms(
             };
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
-            let running_avg = if accum_count == 0 {
-                0
-            } else {
-                accum_bytes / accum_count
-            };
+            let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
             let pct_tiles = if accum.used_tiles == 0 {
                 0.0
             } else {
@@ -1322,9 +1314,9 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                         });
                         if tiles.len() > list_options.limit {
                             if list_options.sort == TileSort::Size {
-                                tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                                tiles.sort_by_key(|tile| Reverse(tile.bytes));
                             } else {
-                                tiles.sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                                tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
                             }
                             tiles.truncate(list_options.limit);
                         }
@@ -1344,9 +1336,9 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         bucket_tiles = bucket_results.into_iter().flatten().collect();
         if bucket_tiles.len() > list_options.limit {
             if list_options.sort == TileSort::Size {
-                bucket_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
             } else {
-                bucket_tiles.sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
             }
             bucket_tiles.truncate(list_options.limit);
         }
@@ -1397,7 +1389,7 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         .into_iter()
         .map(|Reverse((bytes, zoom, x, y))| TopTile { zoom, x, y, bytes })
         .collect::<Vec<_>>();
-    top_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    top_tiles.sort_by_key(|tile| Reverse(tile.bytes));
 
     let empty_ratio = if used == 0 {
         0.0
@@ -2241,7 +2233,7 @@ fn zoom_partitions(conn: &Connection, readers: usize) -> Result<Vec<Vec<u8>>> {
     if counts.is_empty() {
         return Ok(Vec::new());
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by_key(|item| Reverse(item.1));
     let reader_count = readers.max(1);
     let mut groups: Vec<(u64, Vec<u8>)> = (0..reader_count).map(|_| (0u64, Vec::new())).collect();
     for (zoom, count) in counts {

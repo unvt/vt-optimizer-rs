@@ -214,7 +214,11 @@ pub fn encode_geometry(geometry: &Geometry<f32>) -> Result<GeomData> {
     }
 }
 
-pub fn simplify_geometry(geometry: &Geometry<f32>, tolerance: f32) -> Geometry<f32> {
+pub fn simplify_geometry<T: geo_types::CoordNum + Into<f64>>(
+    geometry: &Geometry<T>,
+    tolerance: impl Into<f64>,
+) -> Geometry<T> {
+    let tolerance = tolerance.into();
     if tolerance <= 0.0 {
         return geometry.clone();
     }
@@ -263,7 +267,10 @@ pub fn simplify_geometry(geometry: &Geometry<f32>, tolerance: f32) -> Geometry<f
     }
 }
 
-fn simplify_ring(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
+fn simplify_ring<T: geo_types::CoordNum + Into<f64>>(
+    points: &[Coord<T>],
+    tolerance: f64,
+) -> Vec<Coord<T>> {
     if points.len() <= 4 {
         return points.to_vec();
     }
@@ -275,7 +282,17 @@ fn simplify_ring(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
         points.to_vec()
     };
     let simplified = simplify_line(&core, tolerance);
-    if simplified.len() < 3 {
+    // Reject a collapsed or reversed ring. Translate to its first vertex
+    // before taking cross products to retain precision at large coordinates.
+    let area = |ring: &[Coord<T>]| {
+        let origin = ring[0];
+        let x = |p: Coord<T>| p.x.into() - origin.x.into();
+        let y = |p: Coord<T>| p.y.into() - origin.y.into();
+        ring.windows(2)
+            .map(|w| x(w[0]) * y(w[1]) - x(w[1]) * y(w[0]))
+            .sum::<f64>()
+    };
+    if simplified.len() < 3 || area(&simplified) * area(&core) <= 0.0 {
         return points.to_vec();
     }
     let mut out = simplified;
@@ -285,20 +302,32 @@ fn simplify_ring(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
     out
 }
 
-fn simplify_line(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
+fn simplify_line<T: geo_types::CoordNum + Into<f64>>(
+    points: &[Coord<T>],
+    tolerance: f64,
+) -> Vec<Coord<T>> {
     if points.len() <= 2 {
         return points.to_vec();
     }
     let sq_tolerance = tolerance * tolerance;
     let mut reduced = simplify_radial_dist(points, sq_tolerance);
+    if reduced.len() < 2 {
+        return points.to_vec();
+    }
     if reduced.len() <= 2 {
         return reduced;
     }
     reduced = simplify_douglas_peucker(&reduced, sq_tolerance);
+    if reduced.len() == 2 && reduced[0] == reduced[1] {
+        return points.to_vec();
+    }
     reduced
 }
 
-fn simplify_radial_dist(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coord<f32>> {
+fn simplify_radial_dist<T: geo_types::CoordNum + Into<f64>>(
+    points: &[Coord<T>],
+    sq_tolerance: f64,
+) -> Vec<Coord<T>> {
     let mut prev = points[0];
     let mut out = vec![prev];
     for point in points.iter().skip(1) {
@@ -314,7 +343,10 @@ fn simplify_radial_dist(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coord<f
 }
 
 // Ramer–Douglas–Peucker algorithm
-fn simplify_douglas_peucker(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coord<f32>> {
+fn simplify_douglas_peucker<T: geo_types::CoordNum + Into<f64>>(
+    points: &[Coord<T>],
+    sq_tolerance: f64,
+) -> Vec<Coord<T>> {
     let last = points.len() - 1;
     let mut simplified = vec![points[0]];
     simplify_dp_step(points, 0, last, sq_tolerance, &mut simplified);
@@ -322,12 +354,12 @@ fn simplify_douglas_peucker(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coo
     simplified
 }
 
-fn simplify_dp_step(
-    points: &[Coord<f32>],
+fn simplify_dp_step<T: geo_types::CoordNum + Into<f64>>(
+    points: &[Coord<T>],
     first: usize,
     last: usize,
-    sq_tolerance: f32,
-    simplified: &mut Vec<Coord<f32>>,
+    sq_tolerance: f64,
+    simplified: &mut Vec<Coord<T>>,
 ) {
     let mut max_sq_dist = sq_tolerance;
     let mut index = None;
@@ -351,31 +383,35 @@ fn simplify_dp_step(
     }
 }
 
-fn get_sq_dist(p1: Coord<f32>, p2: Coord<f32>) -> f32 {
-    let dx = p1.x - p2.x;
-    let dy = p1.y - p2.y;
+fn get_sq_dist<T: geo_types::CoordNum + Into<f64>>(p1: Coord<T>, p2: Coord<T>) -> f64 {
+    let dx = p1.x.into() - p2.x.into();
+    let dy = p1.y.into() - p2.y.into();
     dx * dx + dy * dy
 }
 
-fn get_sq_seg_dist(p: Coord<f32>, p1: Coord<f32>, p2: Coord<f32>) -> f32 {
-    let mut x = p1.x;
-    let mut y = p1.y;
-    let dx = p2.x - x;
-    let dy = p2.y - y;
+fn get_sq_seg_dist<T: geo_types::CoordNum + Into<f64>>(
+    p: Coord<T>,
+    p1: Coord<T>,
+    p2: Coord<T>,
+) -> f64 {
+    let mut x = p1.x.into();
+    let mut y = p1.y.into();
+    let dx = p2.x.into() - x;
+    let dy = p2.y.into() - y;
 
     if dx != 0.0 || dy != 0.0 {
-        let t = ((p.x - x) * dx + (p.y - y) * dy) / (dx * dx + dy * dy);
+        let t = ((p.x.into() - x) * dx + (p.y.into() - y) * dy) / (dx * dx + dy * dy);
         if t > 1.0 {
-            x = p2.x;
-            y = p2.y;
+            x = p2.x.into();
+            y = p2.y.into();
         } else if t > 0.0 {
             x += dx * t;
             y += dy * t;
         }
     }
 
-    let dx = p.x - x;
-    let dy = p.y - y;
+    let dx = p.x.into() - x;
+    let dy = p.y.into() - y;
     dx * dx + dy * dy
 }
 

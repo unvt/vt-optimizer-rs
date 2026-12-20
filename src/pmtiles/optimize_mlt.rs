@@ -14,7 +14,7 @@ use std::{
 };
 
 // PMTiles v3 uses 1=none, 2=gzip and 3=brotli. The existing encoder uses 0-based IDs.
-fn compress(bytes: &[u8], code: u8) -> Result<Vec<u8>> {
+pub(super) fn compress(bytes: &[u8], code: u8) -> Result<Vec<u8>> {
     match code {
         0 | 1 => Ok(bytes.to_vec()),
         2 | 3 => encode_internal_bytes(bytes, code - 1),
@@ -22,7 +22,11 @@ fn compress(bytes: &[u8], code: u8) -> Result<Vec<u8>> {
     }
 }
 
-fn metadata(mut file: &File, h: &Header, pruner: &Pruner<'_>) -> Result<Vec<u8>> {
+fn metadata(
+    mut file: &File,
+    h: &Header,
+    retained: &std::collections::HashSet<String>,
+) -> Result<Vec<u8>> {
     let mut json = if h.metadata_length == 0 {
         serde_json::json!({})
     } else {
@@ -35,11 +39,7 @@ fn metadata(mut file: &File, h: &Header, pruner: &Pruner<'_>) -> Result<Vec<u8>>
         .as_object_mut()
         .context("expected PMTiles metadata object")?;
     if let Some(layers) = map.get_mut("vector_layers").and_then(Value::as_array_mut) {
-        layers.retain(|l| {
-            l["id"]
-                .as_str()
-                .is_some_and(|id| pruner.retained.contains(id))
-        });
+        layers.retain(|l| l["id"].as_str().is_some_and(|id| retained.contains(id)));
     }
     for (key, zoom) in [("minzoom", h.min_zoom), ("maxzoom", h.max_zoom)] {
         if let Some(value) = map.get_mut(key) {
@@ -87,7 +87,7 @@ fn directories(entries: &[Entry], compression: u8) -> Result<(Vec<u8>, Vec<u8>)>
 
 pub(super) fn write(
     mut file: &File,
-    mut h: Header,
+    h: Header,
     output: &Path,
     mut pruner: Pruner<'_>,
     drop_empty_tiles: bool,
@@ -97,7 +97,7 @@ pub(super) fn write(
     let mut stats = PruneStats::default();
     let mut entries: Vec<Entry> = Vec::new();
     let mut previous = Vec::new();
-    let mut addressed = 0u64;
+
     let root = read_directory_section(file, &h, h.root_offset, h.root_length)?;
     let mut stack = vec![root.into_iter()];
     while let Some(level) = stack.last_mut() {
@@ -150,7 +150,7 @@ pub(super) fn write(
                 id = next;
                 continue;
             }
-            addressed += n;
+
             let encoded = if optimized == payload {
                 bytes.clone()
             } else {
@@ -175,13 +175,27 @@ pub(super) fn write(
             id = next;
         }
     }
+    data.rewind()?;
+    write_archive(file, h, output, &pruner.retained, &entries, data)?;
+    Ok(stats)
+}
+
+pub(super) fn write_archive(
+    file: &File,
+    mut h: Header,
+    output: &Path,
+    retained: &std::collections::HashSet<String>,
+    entries: &[Entry],
+    mut data: impl Read,
+) -> Result<()> {
+    let dir = output.parent().unwrap_or(Path::new("."));
     if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
         h.min_zoom = tile_id_to_xyz(first.tile_id).0;
         h.max_zoom = tile_id_to_xyz(last.tile_id + u64::from(last.run_length) - 1).0;
         h.center_zoom = h.center_zoom.clamp(h.min_zoom, h.max_zoom);
     }
-    let metadata = metadata(file, &h, &pruner)?;
-    let (root, leaves) = directories(&entries, h.internal_compression)?;
+    let metadata = metadata(file, &h, retained)?;
+    let (root, leaves) = directories(entries, h.internal_compression)?;
     h.root_offset = HEADER_SIZE as u64;
     h.root_length = root.len() as u64;
     h.metadata_offset = h.root_offset + h.root_length;
@@ -189,8 +203,8 @@ pub(super) fn write(
     h.leaf_offset = h.metadata_offset + h.metadata_length;
     h.leaf_length = leaves.len() as u64;
     h.data_offset = h.leaf_offset + h.leaf_length;
-    h.data_length = data.stream_position()?;
-    h.n_addressed_tiles = addressed;
+    h.data_length = entries.last().map_or(0, |e| e.offset + u64::from(e.length));
+    h.n_addressed_tiles = entries.iter().map(|e| u64::from(e.run_length)).sum();
     h.n_tile_entries = entries.len() as u64;
     h.n_tile_contents = h.n_tile_entries;
     h.clustered = 1;
@@ -199,10 +213,9 @@ pub(super) fn write(
     out.write_all(&root)?;
     out.write_all(&metadata)?;
     out.write_all(&leaves)?;
-    data.rewind()?;
     std::io::copy(&mut data, &mut out)?;
     out.persist(output)?;
-    Ok(stats)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -94,10 +94,10 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.3 タイルデータ（MVT / MLT）
 
-* `inspect`、`compare`、`optimize` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
+* `inspect`、`compare`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
-* MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換、MLT の簡略化は対象外。
+* MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換は対象外。
 
 
 * `.mvt` / `.pbf` は Protocol Buffers ベース。
@@ -220,14 +220,11 @@ style 解釈はユーザーが選べる：
 
 ### 4.6 simplify
 
-* まずは vt-optimizer と挙動を乖離させない方針（実装速度優先）
-* 単位：基本は `source-layer` 単位（MVT layer 名）
-* オプション例：
-
-  * `--layer <name>`（複数可）
-  * `--tolerance <float>`（既定は小さめ、または必須）
-  * `--preserve-topology <bool>`（初期は false でも可）
-* 実装は SDK 側の抽象（SimplifyEngine trait）で差し替え可能にする
+* `--z`、`--x`、`--y` で指定した 1 タイルだけを出力する。`--layer` は複数指定でき、省略時は全レイヤーを残す。
+* `--tolerance` はレイヤーのタイル座標単位。省略時または 0 以下では簡略化しない。正の値では距離による間引きと Douglas–Peucker 法を線とポリゴンの各リングに適用する。点は変更しない。
+* 簡略化で面積がゼロになるリングや向きが反転するリングは元の形状を残す。隣接地物間のトポロジーは保証しない。
+* MLT は PMTiles v3 のまま出力し、元の圧縮方式、地物 ID、属性、レイヤーごとの extent を維持する。変更のないレイヤーは元のバイト列を使う。出力ヘッダーの地理範囲と中心は指定した XYZ タイルに合わせる。
+* 選択したレイヤーの地物数と処理前後の頂点数を標準出力に表示する。
 
 ---
 

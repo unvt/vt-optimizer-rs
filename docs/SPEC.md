@@ -94,7 +94,7 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.3 タイルデータ（MVT / MLT）
 
-* `inspect` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
+* `inspect` と `compare` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
 * MLT の MBTiles 入力、最適化、簡略化、出力は対象外。
@@ -122,6 +122,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 
 `<command>`:
 
+* `compare` : PMTiles v3 同士の比較
 * `inspect` : 統計・分布・サンプリング
 * `optimize`: style ベース最適化（レイヤー削除 + feature 削除）
 * `simplify`: ジオメトリ簡略化
@@ -222,6 +223,17 @@ style 解釈はユーザーが選べる：
 * 実装は SDK 側の抽象（SimplifyEngine trait）で差し替え可能にする
 
 ---
+
+### 4.7 compare
+
+`vt-optimizer compare a.pmtiles b.pmtiles` で A を基準に B との差（B − A）を表示する。
+
+* ファイル全体のサイズと、XYZ ごとの格納バイト数を区別する。後者は同じデータを参照する座標も個別に数える。
+* ディレクトリをタイル ID 順に照合し、共通座標と片方だけの座標をズーム別に集計する。既定ではタイル本体を読まない。
+* `--topn N` は片方だけにある座標の例と、共通座標のサイズ差の絶対値上位を各 N 件まで表示する（既定 10、0 で省略）。
+* `--zoom Z` と `--tile Z/X/Y` は排他的。対象を限定してもファイルサイズは全体を示す。
+* `--include-layer-list` または `--tile` で MLT / MVT をデコードし、各入力で選択された全座標の地物数と頂点数をレイヤー名ごとに比較する。属性や形状の同一性は判定しない。
+* `--report-format text|json`（既定 text）。差があっても比較成功時は終了コード 0 とする。
 
 ## 5. Style 解釈仕様（Mapbox / MapLibre）
 

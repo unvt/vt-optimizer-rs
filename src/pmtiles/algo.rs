@@ -46,7 +46,11 @@ pub fn tile_id_to_xyz(tile_id: u64) -> (u8, u32, u32) {
     let mut z = 1u8;
     loop {
         let base_id = (pow4(z) - 1) / 3;
-        let next_base = (pow4(z + 1) - 1) / 3;
+        let next_base = if z == 31 {
+            u64::MAX / 3
+        } else {
+            (pow4(z + 1) - 1) / 3
+        };
         if tile_id < next_base {
             let idx = tile_id - base_id;
             let (x, y) = h2xy_discrete(idx as usize, z as usize, Variant::Hilbert);

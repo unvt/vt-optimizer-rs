@@ -28,6 +28,7 @@ fn main() -> Result<()> {
     init_tracing(&cli.log);
 
     match cli.command {
+        Some(Command::Compare(args)) => vt_optimizer::compare::run(args)?,
         Some(Command::Inspect(args)) => {
             run_inspect(args)?;
         }

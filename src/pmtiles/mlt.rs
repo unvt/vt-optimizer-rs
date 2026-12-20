@@ -15,6 +15,7 @@ pub(super) fn accumulate(
     map: &mut BTreeMap<String, LayerAccum>,
     payload: &[u8],
     selected: u64,
+    counts: crate::counting::CountOptions,
 ) -> Result<()> {
     let mut decoder = Decoder::default();
     for raw in Parser::default().parse_layers(payload)? {
@@ -25,8 +26,9 @@ pub(super) fn accumulate(
         let mut features = layer.iter_features();
         while let Some(feature) = features.next() {
             let feature = feature?;
-            entry.feature_count += selected;
-            entry.vertex_count += count_vertices(feature.geometry()) as u64 * selected;
+            if !entry.record(feature.geometry(), layer.extent().get(), counts, selected) {
+                continue;
+            }
             for column in feature.iter_properties() {
                 entry.property_keys.insert(column.name().to_string());
                 entry.property_values.insert(value_text(column.value()));

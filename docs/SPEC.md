@@ -183,7 +183,16 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
   * `--histogram-buckets 10`（デフォルト 10）
   * `--topn <k>`: 最大タイル（サイズ）上位 k 件（z/x/y、bytes、layer count 等）
   * `--sample <count|ratio>`: サンプリングは **ズームごと**に適用する
-  * `--include-layer-list`: レイヤー統計を出力する（明示指定がない場合は省略）
+  * `--include-layer-list`: レイヤー統計を出力する。
+
+#### inspect と compare のレイヤー集計オプション
+
+以下は単独でも併用でもレイヤー統計を有効にする。指定しない場合はバッファを含む従来の集計・出力を維持する。タイル数と格納バイト数には影響しない。
+
+* `--in-tile-only`（別名 `--in-tile`）では点の x、y がともに `[0, extent)` の場合に数える。線と面はパートごとに外接矩形を求め、各軸で最大値が 0 より大きく最小値が extent 未満なら数える。面の判定には外周だけを使う。対象パートが 1 つ以上ある地物とその属性を 1 回数え、頂点は対象パートのものだけを数える。
+* `--parts` は複数の点、線、面を個別に数える。内周は独立のパートに含めない。`inspect` の JSON には `part_count`、`compare` には `parts_a` と `parts_b` を追加する。
+* `--length`（別名 `--line-length`）は線の各区間のユークリッド距離に `256 / extent` を掛けて合計する。面の周長は含めない。`--in-tile-only` 併用時は区間の中点が両軸とも `[0, extent)` にある場合だけ全長を加算する。中点や地物単位の長さは整数に丸めない。JSON の単位は px で、項目は `line_length_px` または `line_length_px_a` と `line_length_px_b`。
+* `inspect` はファイル単位の `file_layers` が対象で、単一タイルの `tile_summary` は従来通り。新オプションを指定した NDJSON では `type=layer` の各行の `layer` に集計値を出力する。`compare --tile` は指定座標で同じ集計を行う。
 
 ### 4.5 optimize
 

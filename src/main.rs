@@ -239,6 +239,7 @@ fn main() -> Result<()> {
                     ndjson_lite: false,
                     ndjson_compact: false,
                     include_layer_list: false,
+                    counts: Default::default(),
                     tile_info_format: vt_optimizer::cli::TileInfoFormat::Full,
                 };
                 run_inspect(args)?;
@@ -269,6 +270,7 @@ fn main() -> Result<()> {
                 ndjson_lite: false,
                 ndjson_compact: false,
                 include_layer_list: false,
+                counts: Default::default(),
                 tile_info_format: vt_optimizer::cli::TileInfoFormat::Full,
             };
             run_inspect(args)?;
@@ -284,7 +286,8 @@ fn init_tracing(level: &str) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
+fn run_inspect(mut args: vt_optimizer::cli::InspectArgs) -> Result<()> {
+    args.include_layer_list |= args.counts.enabled();
     let output = resolve_output_format(args.output, args.ndjson_compact);
     let stats_filter = vt_optimizer::output::parse_stats_filter(args.stats.as_deref())?;
     if args.ndjson_lite && output != ReportFormat::Ndjson {
@@ -370,10 +373,10 @@ fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("cannot infer input format from path"))?;
     let report = match input_format {
         vt_optimizer::format::TileFormat::Mbtiles => {
-            inspect_mbtiles_with_options(&args.input, options)?
+            vt_optimizer::mbtiles::inspect_mbtiles_with_counts(&args.input, options, args.counts)?
         }
         vt_optimizer::format::TileFormat::Pmtiles => {
-            inspect_pmtiles_with_options(&args.input, &options)?
+            vt_optimizer::pmtiles::inspect_pmtiles_with_counts(&args.input, &options, args.counts)?
         }
     };
     let report = vt_optimizer::output::apply_tile_info_format(report, args.tile_info_format);
@@ -397,6 +400,11 @@ fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
                     && stats_filter.includes(vt_optimizer::output::StatsSection::Summary),
                 compact: args.ndjson_compact,
             };
+            if args.counts.enabled() {
+                for layer in &report.file_layers {
+                    println!("{}", serde_json::json!({"type":"layer","layer":layer}));
+                }
+            }
             for line in ndjson_lines(&report, options)? {
                 println!("{}", line);
             }
@@ -550,7 +558,12 @@ fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
             }
             if include_layers && !hide_tile_summary_sections && !report.file_layers.is_empty() {
                 println!();
-                println!("{}", emphasize_section_heading("## Layers"));
+                let heading = if args.counts.in_tile_only {
+                    "## Layers (in-tile only)"
+                } else {
+                    "## Layers"
+                };
+                println!("{}", emphasize_section_heading(heading));
                 let name_width = report
                     .file_layers
                     .iter()
@@ -602,9 +615,16 @@ fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
                     pad_left("# of keys", keys_width),
                     pad_left("# of values", values_width),
                 );
+                let mut layers_header = layers_header;
+                if args.counts.parts {
+                    layers_header.push_str("        Parts");
+                }
+                if args.counts.length {
+                    layers_header.push_str("        Length (px)");
+                }
                 println!("{}", emphasize_table_header(&layers_header));
                 for layer in report.file_layers.iter() {
-                    println!(
+                    print!(
                         "  {} {} {} {} {}",
                         pad_right(&layer.name, name_width),
                         pad_left(&layer.vertex_count.to_string(), vertices_width),
@@ -612,6 +632,13 @@ fn run_inspect(args: vt_optimizer::cli::InspectArgs) -> Result<()> {
                         pad_left(&layer.property_key_count.to_string(), keys_width),
                         pad_left(&layer.property_value_count.to_string(), values_width),
                     );
+                    if let Some(n) = layer.part_count {
+                        print!(" {n:>12}");
+                    }
+                    if let Some(px) = layer.line_length_px {
+                        print!(" {px:>18.3}");
+                    }
+                    println!();
                 }
             }
             if show_layers_tip && !include_summary {

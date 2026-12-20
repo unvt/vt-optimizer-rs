@@ -1,5 +1,5 @@
+pub use crate::counting::LayerAccum;
 use crate::mbtiles::MbtilesStats;
-use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StatAccum {
@@ -26,20 +26,5 @@ impl StatAccum {
             max_bytes: self.max_bytes,
             avg_bytes,
         }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct LayerAccum {
-    pub feature_count: u64,
-    pub vertex_count: u64,
-    pub layer_type: Option<String>,
-    pub property_keys: HashSet<String>,
-    pub property_values: HashSet<String>,
-}
-
-impl LayerAccum {
-    pub fn new() -> Self {
-        Self::default()
     }
 }

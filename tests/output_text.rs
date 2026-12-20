@@ -219,6 +219,8 @@ fn format_tile_summary_text_includes_tile_counts() {
 fn summarize_file_layers_accumulates_counts() {
     let layers = vec![
         vt_optimizer::mbtiles::FileLayerSummary {
+            part_count: None,
+            line_length_px: None,
             name: "a".to_string(),
             vertex_count: 10,
             feature_count: 2,
@@ -226,6 +228,8 @@ fn summarize_file_layers_accumulates_counts() {
             property_value_count: 4,
         },
         vt_optimizer::mbtiles::FileLayerSummary {
+            part_count: None,
+            line_length_px: None,
             name: "b".to_string(),
             vertex_count: 20,
             feature_count: 5,

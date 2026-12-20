@@ -1,7 +1,8 @@
+use crate::counting::CountOptions;
 use crate::mbtiles::{
     HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
-    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, count_vertices,
-    encode_tile_payload, format_property_value, prune_tile_layers, simplify_tile_payload,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, encode_tile_payload,
+    prune_tile_layers, simplify_tile_payload,
 };
 use crate::pmtiles::{
     LayerAccum, StatAccum,
@@ -17,7 +18,6 @@ use brotli::{CompressorWriter, Decompressor};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use mvt_reader::Reader;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -766,43 +766,42 @@ pub(crate) fn accumulate_layers(
     tile_type: u8,
     payload: Vec<u8>,
     selected: u64,
+    counts: CountOptions,
 ) -> Result<()> {
     if tile_type == TILE_TYPE_MLT {
-        return super::mlt::accumulate(map, &payload, selected).context("decode MLT tile");
+        return super::mlt::accumulate(map, &payload, selected, counts).context("decode MLT tile");
     }
-    let reader =
-        Reader::new(payload).map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-    let layers = reader
-        .get_layer_metadata()
-        .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-    for layer in layers {
-        let entry = map.entry(layer.name.clone()).or_default();
-        entry.feature_count += (layer.feature_count as u64) * selected;
-        let features = reader
-            .get_features(layer.layer_index)
-            .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-        for feature in features {
-            entry.vertex_count += (count_vertices(&feature.geometry) as u64) * selected;
-            if let Some(props) = feature.properties {
-                for (key, value) in props {
-                    entry.property_keys.insert(key.clone());
-                    entry.property_values.insert(format_property_value(&value));
-                }
-            }
-        }
-    }
-    Ok(())
+    crate::counting::accumulate_mvt(map, payload, selected, counts)
 }
 
 pub fn build_file_layer_list_pmtiles(
+    file: &File,
+    header: &Header,
+    entries: &[Entry],
+    options: &InspectOptions,
+    total_tiles: u64,
+    progress: Option<&mut ProgressTracker>,
+) -> Result<Vec<crate::mbtiles::FileLayerSummary>> {
+    counted_layers(
+        file,
+        header,
+        entries,
+        options,
+        total_tiles,
+        progress,
+        CountOptions::default(),
+    )
+}
+fn counted_layers(
     mut file: &File,
     header: &Header,
     entries: &[Entry],
     options: &InspectOptions,
     total_tiles: u64,
     mut progress: Option<&mut ProgressTracker>,
+    counts: CountOptions,
 ) -> Result<Vec<crate::mbtiles::FileLayerSummary>> {
-    if !options.include_layer_list {
+    if !options.include_layer_list && !counts.enabled() {
         return Ok(Vec::new());
     }
 
@@ -849,19 +848,13 @@ pub fn build_file_layer_list_pmtiles(
                 .context("seek tile data")?;
             file.read_exact(&mut data).context("read tile data")?;
             let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
-            accumulate_layers(&mut map, header.tile_type, payload, selected)?;
+            accumulate_layers(&mut map, header.tile_type, payload, selected, counts)?;
         }
     }
 
     let mut result = map
         .into_iter()
-        .map(|(name, accum)| crate::mbtiles::FileLayerSummary {
-            name,
-            vertex_count: accum.vertex_count,
-            feature_count: accum.feature_count,
-            property_key_count: accum.property_keys.len(),
-            property_value_count: accum.property_values.len(),
-        })
+        .map(|(name, accum)| accum.summary(name, counts))
         .collect::<Vec<_>>();
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
@@ -936,7 +929,13 @@ fn inspect_tile(
     let (_, data) = read_target_tile(file, header, entries, coord)?;
     let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
     let mut map = BTreeMap::new();
-    accumulate_layers(&mut map, header.tile_type, payload, 1)?;
+    accumulate_layers(
+        &mut map,
+        header.tile_type,
+        payload,
+        1,
+        CountOptions::default(),
+    )?;
     let mut keys = HashSet::new();
     let mut values = HashSet::new();
     let mut layers = Vec::new();
@@ -975,6 +974,14 @@ fn inspect_tile(
 pub fn inspect_pmtiles_with_options(
     path: &Path,
     options: &InspectOptions,
+) -> Result<MbtilesReport> {
+    inspect_pmtiles_with_counts(path, options, CountOptions::default())
+}
+
+pub fn inspect_pmtiles_with_counts(
+    path: &Path,
+    options: &InspectOptions,
+    counts: CountOptions,
 ) -> Result<MbtilesReport> {
     ensure_pmtiles_path(path)?;
     let file = File::open(path)
@@ -1103,7 +1110,7 @@ pub fn inspect_pmtiles_with_options(
     if let Some(progress) = histograms_by_zoom_progress {
         progress.finish();
     }
-    let mut layers_progress = if options.include_layer_list {
+    let mut layers_progress = if options.include_layer_list || counts.enabled() {
         progress_for_phase(
             "processing layers",
             total_estimate,
@@ -1113,13 +1120,14 @@ pub fn inspect_pmtiles_with_options(
     } else {
         None
     };
-    let mut file_layers = build_file_layer_list_pmtiles(
+    let mut file_layers = counted_layers(
         &file,
         &header,
         &root_entries,
         options,
         overall.tile_count,
         layers_progress.as_mut(),
+        counts,
     )?;
     if let Some(progress) = layers_progress {
         progress.finish();

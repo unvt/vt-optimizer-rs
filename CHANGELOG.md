@@ -8,27 +8,27 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
-- Add `--in-tile-only`, `--parts` and `--length` to `inspect` and `compare` for comparing layer content across tile generators.
-- Extract and simplify individual MLT tiles from PMTiles v3, preserving feature IDs, properties and layer extents.
-- Optimize MLT in PMTiles v3 using style visibility and feature filters while preserving MLT output.
-- Compare PMTiles coverage, stored bytes and optional MVT/MLT layer counts with `vt-optimizer compare a.pmtiles b.pmtiles`.
-- Inspect MLT layers in PMTiles v3 and show individual PMTiles tile summaries for MVT and MLT.
-- Add before/after metrics to optimize reports (tile size, file size, features, vertices).
+- Inspect, optimize and simplify MapLibre Tiles (MLT) in PMTiles v3. Optimization and simplification preserve MLT output.
+- Compare two PMTiles archives with `vt-optimizer compare a.pmtiles b.pmtiles`. Report XYZ coverage, stored tile sizes and optional layer statistics across MVT and MLT.
+- Use `--in-tile-only`, `--parts` and `--length` in `inspect` and `compare` to exclude buffer-only parts, count individual geometry parts and measure line lengths in 256-pixel tile units.
+- Inspect individual MVT or MLT tiles in PMTiles with `--tile z/x/y --summary`.
 
 ### Changed
-- Require Rust 1.98 or newer to build with the MLT decoder.
-- Add colored headings/labels and before/after deltas to optimize text summary.
+- Building from source requires Rust 1.98 or newer.
 
 ### Fixed
-- TBD_UNVT_CHANGELOG_FIXED
-
-### Security
-- TBD_UNVT_CHANGELOG_SECURITY
+- Keep the original polygon ring when simplification would collapse it or reverse its winding.
 
 ## [0.5.0] - 2026-01-20
 
+### Added
+- Add before/after metrics to optimize reports (tile size, file size, features, vertices).
+
 ### Changed
+- Add colored headings/labels and before/after deltas to optimize text summary.
 - Inspect defaults: layer statistics are now opt-in via `--include-layer-list` to avoid expensive scans by default.
 
 ### Performance

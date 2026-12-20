@@ -1,7 +1,8 @@
 [package]
 name = "vt-optimizer-rs"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
+rust-version = "1.98"
 license = "MIT"
 description = "A fast CLI to inspect and optimize MBTiles/PMTiles vector tiles."
 homepage = "https://github.com/yuiseki/vt-optimizer-rs"
@@ -38,6 +39,7 @@ hilbert_2d = "1.1"
 varint-rs = "2.2"
 indicatif = "0.18"
 mvt-reader = "2.2.0"
+mlt-core = { version = "0.26.0", default-features = false, features = ["decoding", "simple-encoding"] }
 flate2 = "1"
 nu-ansi-term = "0.50"
 brotli = "8.0"

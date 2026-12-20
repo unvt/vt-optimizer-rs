@@ -482,3 +482,380 @@ fn inspect_pmtiles_collects_layer_list() {
     assert_eq!(layers[1].property_key_count, 2);
     assert_eq!(layers[1].property_value_count, 2);
 }
+
+fn mlt_archive(path: &Path, bytes: &[u8]) {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let directory = encode_directory(&[Entry {
+        tile_id: 1,
+        offset: 0,
+        length: bytes.len() as u32,
+        run_length: 4,
+    }])
+    .unwrap();
+    let mut header = build_header(directory.len() as u64, bytes.len() as u64, 1, 1, 1);
+    header.tile_type = 6;
+    header.n_addressed_tiles = 4;
+    let mut file = File::create(path).unwrap();
+    write_header(&file, &header).unwrap();
+    file.write_all(&directory).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+#[test]
+fn inspect_mlt_layers_and_filtered_tile() {
+    // Tag 01, layer "poi", one point (1,2) with unsigned rank=7.
+    let mut tile = vec![
+        0, 1, 3, b'p', b'o', b'i', 128, 32, 2, 4, 18, 4, b'r', b'a', b'n', b'k', 2, 0x30, 2, 1, 1,
+        0, 0x13, 0x42, 2, 2, 2, 4, 0x10, 2, 1, 1, 7,
+    ];
+    tile[0] = (tile.len() - 1) as u8;
+    let mut other = tile.clone();
+    other[3..6].copy_from_slice(b"bus");
+    tile.extend(other);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.pmtiles");
+    mlt_archive(&path, &tile);
+    let options = InspectOptions {
+        include_layer_list: true,
+        summary: true,
+        tile: Some(vt_optimizer::mbtiles::TileCoord {
+            zoom: 1,
+            x: 1,
+            y: 0,
+        }),
+        layers: vec!["poi".into()],
+        ..Default::default()
+    };
+    let unfiltered = InspectOptions {
+        layers: vec![],
+        ..options.clone()
+    };
+    let report = inspect_pmtiles_with_options(&path, &unfiltered).unwrap();
+    assert_eq!(report.file_layers.len(), 2);
+    let all = report.tile_summary.unwrap();
+    assert_eq!(
+        (
+            all.total_features,
+            all.property_key_count,
+            all.property_value_count
+        ),
+        (2, 1, 1)
+    );
+    let report = inspect_pmtiles_with_options(&path, &options).unwrap();
+    assert_eq!(report.file_layers.len(), 1);
+    let layer = &report.file_layers[0];
+    assert_eq!(layer.name, "poi");
+    assert_eq!(
+        (
+            layer.feature_count,
+            layer.vertex_count,
+            layer.property_key_count,
+            layer.property_value_count
+        ),
+        (4, 4, 1, 1)
+    );
+    let summary = report.tile_summary.unwrap();
+    assert_eq!(
+        (
+            summary.layer_count,
+            summary.total_features,
+            summary.vertex_count
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(summary.layers[0].name, "poi");
+    assert_eq!(summary.layers[0].property_keys, ["rank"]);
+}
+
+#[test]
+fn inspect_invalid_mlt_reports_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid.pmtiles");
+    mlt_archive(&path, &[32, 1]);
+    let options = InspectOptions {
+        include_layer_list: true,
+        ..Default::default()
+    };
+    let err = inspect_pmtiles_with_options(&path, &options).unwrap_err();
+    assert!(err.to_string().contains("MLT"), "{err}");
+}
+
+#[test]
+fn optimize_mlt_keeps_wire_format_and_filters_features() {
+    use mlt_core::{Decoder, Parser};
+    use vt_optimizer::pmtiles::{read_directory_section, read_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    // Two points with rank 7 and 8, IDs 41 and 42, extent 8192.
+    let mut layer = vec![
+        0, 1, 3, b'p', b'o', b'i', 128, 64, 3, 0, 4, 18, 4, b'r', b'a', b'n', b'k', 0x10, 2, 2, 2,
+        41, 42, 2, 0x30, 2, 2, 2, 0, 0, 0x13, 0x42, 4, 4, 2, 4, 4, 4, 0x10, 2, 2, 2, 7, 8,
+    ];
+    layer[0] = (layer.len() - 1) as u8;
+    let mut tile = layer.clone();
+    let mut hidden = layer.clone();
+    hidden[3..6].copy_from_slice(b"bus");
+    tile.extend(hidden);
+    mlt_archive(&input, &tile);
+    fs::write(&json,r#"{"layers":[{"source":"osm","source-layer":"poi","filter":["all",["==","$type","Point"],["==",["get","rank"],8]]},{"source":"osm","source-layer":"bus","minzoom":2}]}"#).unwrap();
+    let style = read_style(&json).unwrap();
+    for filter in [false, true] {
+        let stats = prune_pmtiles_layer_only(&input, &output, &style, filter, true).unwrap();
+        assert_eq!(
+            stats.removed_features_by_zoom[&1],
+            if filter { 12 } else { 8 }
+        );
+        let mut f = File::open(&output).unwrap();
+        let h = read_header(&f).unwrap();
+        assert_eq!(
+            (h.tile_type, h.tile_compression, h.n_addressed_tiles),
+            (6, 1, 4)
+        );
+        let entries = read_directory_section(&f, &h, h.root_offset, h.root_length).unwrap();
+        assert_eq!(entries[0].run_length, 4);
+        f.seek(SeekFrom::Start(h.data_offset)).unwrap();
+        let mut bytes = vec![0; entries[0].length as usize];
+        f.read_exact(&mut bytes).unwrap();
+        if !filter {
+            assert_eq!(bytes, layer);
+            continue;
+        }
+        let mut layers = Parser::default().parse_layers(&bytes).unwrap();
+        assert_eq!(layers.len(), 1);
+        let l = layers
+            .pop()
+            .unwrap()
+            .into_tile(&mut Decoder::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.extent().get(), 8192);
+        assert_eq!(l.feature_count(), 1);
+        assert_eq!(l.features()[0].id(), Some(42));
+        assert_eq!(
+            l.features()[0].properties(),
+            &[mlt_core::PropValue::U32(Some(8))]
+        );
+        assert_eq!(
+            l.features()[0].geometry(),
+            &geo_types::Geometry::Point(geo_types::Point::new(3, 4))
+        );
+    }
+}
+
+#[test]
+fn optimize_mlt_unknown_filter_keep_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi","filter":["==","missing",1]}]}"#,
+    )
+    .unwrap();
+    let style = read_style(&json).unwrap();
+    for keep in [true, false] {
+        let stats = prune_pmtiles_layer_only(&input, &output, &style, true, keep).unwrap();
+        assert_eq!(stats.unknown_filters, 4);
+        let r = inspect_pmtiles_with_options(
+            &output,
+            &InspectOptions {
+                include_layer_list: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r.file_layers.len(), usize::from(keep));
+    }
+}
+
+#[test]
+fn optimize_mlt_derives_zoom_range_from_retained_tiles() {
+    use vt_optimizer::pmtiles::{read_header, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    let f = File::options().read(true).write(true).open(&input).unwrap();
+    let mut h = read_header(&f).unwrap();
+    h.min_zoom = 0;
+    h.max_zoom = 14;
+    write_header(&f, &h).unwrap();
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi"}]}"#,
+    )
+    .unwrap();
+    prune_pmtiles_layer_only(&input, &output, &read_style(&json).unwrap(), false, true).unwrap();
+    let h = read_header(&File::open(output).unwrap()).unwrap();
+    assert_eq!((h.min_zoom, h.max_zoom), (1, 1));
+}
+
+#[test]
+fn optimize_mlt_cli_drops_empty_zoom_in_shared_run() {
+    use vt_optimizer::pmtiles::{Entry, encode_directory, read_header, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let json = dir.path().join("style.json");
+    mlt_archive(
+        &input,
+        &[
+            21, 1, 3, b'p', b'o', b'i', 128, 32, 1, 4, 2, 0x30, 2, 1, 1, 0, 0x13, 0x42, 2, 2, 2, 4,
+        ],
+    );
+    let mut f = File::options().read(true).write(true).open(&input).unwrap();
+    let mut h = read_header(&f).unwrap();
+    h.min_zoom = 0;
+    write_header(&f, &h).unwrap();
+    f.write_all(
+        &encode_directory(&[Entry {
+            tile_id: 0,
+            run_length: 4,
+            length: 22,
+            offset: 0,
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &json,
+        r#"{"layers":[{"source":"osm","source-layer":"poi","minzoom":1}]}"#,
+    )
+    .unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .current_dir(dir.path())
+        .args([
+            "optimize",
+            "input.pmtiles",
+            "--output",
+            "result.pmtiles",
+            "--style",
+            "style.json",
+            "--drop-empty-tiles",
+            "--report-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let h = read_header(&File::open(dir.path().join("result.pmtiles")).unwrap()).unwrap();
+    assert_eq!((h.min_zoom, h.max_zoom, h.n_addressed_tiles), (1, 1, 3));
+}
+
+#[test]
+fn simplify_mlt_filters_layers_and_preserves_coordinates_ids_and_properties() {
+    use geo_types::{Geometry, LineString, Point};
+    use mlt_core::{
+        Decoder, Parser, PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    use vt_optimizer::mbtiles::TileCoord;
+    use vt_optimizer::pmtiles::{read_directory_section, read_header, simplify_pmtiles_tile};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pmtiles");
+    let output = dir.path().join("output.pmtiles");
+    let cfg = EncoderConfig::from_profile(Profile::FastEncoding);
+    let mut roads = TileLayer::builder("roads", 8192).unwrap();
+    let key = roads.add_property("rank", PropKind::U32).unwrap();
+    let mut feature = roads.feature(Geometry::LineString(LineString::from(vec![
+        (-4, 1),
+        (0, 2),
+        (8, 1),
+    ])));
+    feature
+        .id(Some(42))
+        .property(key, PropValue::U32(Some(8)))
+        .unwrap();
+    feature.finish().unwrap();
+    let mut poi = TileLayer::builder("poi", 4096).unwrap();
+    poi.feature(Geometry::Point(Point::new(1, 2)))
+        .finish()
+        .unwrap();
+    let mut bytes = roads.finish().encode(cfg).unwrap();
+    bytes.extend(poi.finish().encode(cfg).unwrap());
+    mlt_archive(&input, &bytes);
+    let coord = TileCoord {
+        zoom: 1,
+        x: 1,
+        y: 0,
+    };
+    let read = || {
+        let mut file = File::open(&output).unwrap();
+        let h = read_header(&file).unwrap();
+        assert_eq!(
+            (h.tile_type, h.tile_compression, h.n_addressed_tiles),
+            (6, 1, 1)
+        );
+        assert_eq!((h.min_zoom, h.max_zoom, h.center_zoom), (1, 1, 1));
+        assert_eq!(
+            (h.min_longitude, h.max_longitude, h.min_latitude),
+            (0, 1800000000, 0)
+        );
+        assert!(h.center_longitude > 0 && h.center_latitude > 0);
+        let entries = read_directory_section(&file, &h, h.root_offset, h.root_length).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].tile_id,
+            vt_optimizer::pmtiles::tile_id_from_xyz(1, 1, 0)
+        );
+        file.seek(SeekFrom::Start(h.data_offset)).unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        data
+    };
+    let stats = simplify_pmtiles_tile(&input, &output, coord, &[], None).unwrap();
+    assert_eq!(
+        (
+            stats.feature_count,
+            stats.vertices_before,
+            stats.vertices_after
+        ),
+        (2, 4, 4)
+    );
+    assert_eq!(read(), bytes);
+    let stats =
+        simplify_pmtiles_tile(&input, &output, coord, &["roads".into()], Some(1.5)).unwrap();
+    assert_eq!(
+        (
+            stats.feature_count,
+            stats.vertices_before,
+            stats.vertices_after
+        ),
+        (1, 3, 2)
+    );
+    let data = read();
+    let mut layers = Parser::default().parse_layers(&data).unwrap();
+    assert_eq!(layers.len(), 1);
+    let layer = layers
+        .pop()
+        .unwrap()
+        .into_tile(&mut Decoder::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!((layer.name(), layer.extent().get()), ("roads", 8192));
+    let f = &layer.features()[0];
+    assert_eq!(f.id(), Some(42));
+    assert_eq!(f.properties(), [PropValue::U32(Some(8))]);
+    assert_eq!(
+        f.geometry(),
+        &Geometry::LineString(LineString::from(vec![(-4, 1), (8, 1)]))
+    );
+}

@@ -1,15 +1,21 @@
 # vt-optimizer-rs
 
-A fast CLI to inspect and optimize MBTiles/PMTiles vector tiles. It supports a vt-optimizer compatible legacy interface, modern Mapbox/MapLibre style filters, PMTiles output, and a `vt-compat` mode that mirrors vt-optimizer layer visibility behavior.
+A Rust CLI for inspecting, comparing, and optimizing vector tiles.
+Use [`inspect`](#inspect), [`compare`](#compare), [`optimize`](#optimize) and [`simplify`](#simplify) with PMTiles v3 archives
+containing **Mapbox Vector Tiles (MVT)** or **MapLibre Tiles (MLT)**.
+You can also inspect and optimize MVT in MBTiles.
 
 This project is inspired by and aims to be compatible with ibesora's vt-optimizer. See the original project for reference: https://github.com/ibesora/vt-optimizer
 
-vt-optimizer-rs provides rich CLI options so humans and AI can quickly and deeply inspect vector tiles and optimize them.
+The CLI supports Mapbox and MapLibre style filters, a legacy interface, and a `vt-compat` mode for vt-optimizer layer visibility behavior.
 See [docs/HOW_TO.md](docs/HOW_TO.md).
 
 ## Features
 
-- Inspect MBTiles/PMTiles with histograms, layer stats, and summaries
+- Inspect MBTiles and PMTiles with histograms, layer statistics, and summaries
+- Automatically detect MLT in PMTiles v3 and inspect individual XYZ tiles
+- Compare two PMTiles archives with `vt-optimizer compare a.pmtiles b.pmtiles` to find missing tiles and size changes
+- Use `compare --include-layer-list` to compare feature and vertex counts by layer
 - Optimize (prune) tiles using style visibility and filters
 - Simplify a target tile by z/x/y with optional tolerance
 - PMTiles input/output for optimize
@@ -23,7 +29,7 @@ Download a prebuilt binary from GitHub Releases and put it on your PATH:
 - Get the latest release artifact from [Releases](https://github.com/yuiseki/vt-optimizer-rs/releases).
 - Extract the archive and move `vt-optimizer` (or `vt-optimizer.exe`) into a directory on your PATH.
 
-Or build from source:
+Or build from source with Rust 1.98 or newer and `protoc`:
 
 ```bash
 cargo build --release
@@ -37,6 +43,12 @@ cargo build --release
 
 # inspect a tileset
 ./target/release/vt-optimizer inspect /path/to/tiles.mbtiles
+
+# inspect MLT layers in a PMTiles archive
+./target/release/vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
+
+# compare two builds of the same area
+./target/release/vt-optimizer compare a.pmtiles b.pmtiles
 ```
 
 ## Usage
@@ -46,6 +58,17 @@ This project ships a `vt-optimizer` CLI. It supports both the modern subcommands
 If you want vt-optimizer-style usage, see the Legacy section first.
 
 ### Inspect
+
+PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
+are detected automatically. Use `--include-layer-list` to decode selected
+tiles and aggregate feature, vertex and distinct property counts. Use
+`--tile z/x/y --summary` for a single XYZ tile. MLT is supported in
+PMTiles only.
+
+```bash
+vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
+vt-optimizer inspect asakusa-mlt.pmtiles --tile 14/14554/6449 --summary --layers buildings --report-format json
+```
 
 ```bash
 # basic summary
@@ -61,7 +84,93 @@ vt-optimizer inspect /path/to/tiles.mbtiles --report-format json
 vt-optimizer inspect /path/to/tiles.mbtiles --report-format ndjson
 ```
 
+### Compare
+
+The `compare` subcommand accepts two PMTiles v3 archives. Each can use MVT
+or MLT, so you can compare different encodings or two tile generators.
+
+```bash
+vt-optimizer compare a.pmtiles b.pmtiles
+vt-optimizer compare a.pmtiles b.pmtiles --zoom 14 --topn 5
+vt-optimizer compare a.pmtiles b.pmtiles --tile 14/14554/6449
+vt-optimizer compare a.pmtiles b.pmtiles --include-layer-list --report-format json
+
+# compare Cosmotiler against a Planetiler baseline
+vt-optimizer compare tokyo-planetiler-shortbread-mlt.pmtiles \
+  tokyo-cosmotiler-shortbread.pmtiles --include-layer-list
+```
+
+Use the first archive as the baseline. Positive deltas mean B is larger.
+The default comparison reads PMTiles v3 directories and reports XYZ coverage
+by zoom, examples unique to each side, and the largest absolute changes in
+stored size at shared coordinates. `--topn` limits each list (default 10).
+The file sizes include headers and indexes. The zoom totals count stored
+payload bytes once per XYZ, including references to shared data.
+
+`--include-layer-list` decodes selected MVT or MLT tiles and compares feature
+and vertex counts by layer, including coordinates unique to one side.
+`--tile` enables this automatically. Matching sizes or counts do not establish
+geometry or attribute equality. Differences are reported with exit status 0.
+Read and decode errors return a nonzero status.
+
+### Compare layer content across tile generators
+
+Two generators can encode the same roads as different numbers of features.
+They can also copy points into neighbouring tile buffers. Use the same zoom
+and extract when comparing generators.
+
+```bash
+vt-optimizer inspect kanto.pmtiles --zoom 14 --in-tile-only --parts
+vt-optimizer compare a.pmtiles b.pmtiles --zoom 12 --in-tile-only --parts --length
+```
+
+Each flag enables `--include-layer-list` for `inspect` and `compare`.
+Without these flags the original counts include buffers.
+
+| Option | Effect on layer statistics |
+| --- | --- |
+| `--in-tile-only` | Count a point if both coordinates are in `[0, extent)`. A line or polygon part must have a bounding box overlapping the tile interior on both axes. Polygon bounds use the exterior ring. |
+| `--parts` | Add the number of individual points, lines and polygons. A polygon with holes counts once. |
+| `--length` | Add line length in pixels on a 256-pixel tile, using each layer's extent. Polygon perimeters are excluded. |
+
+A feature contributes once if any part qualifies. Only qualifying parts
+contribute vertices. With `--in-tile-only`, a line segment contributes its
+full length if its midpoint is in the tile. This estimates length without
+clipping. Fractional pixels are retained through aggregation.
+
+JSON adds `part_count` and `line_length_px` to `inspect` rows in `file_layers`
+when requested. In `compare`, look for `parts_a`, `parts_b`,
+`line_length_px_a` and `line_length_px_b` under `layers`. The options affect
+layer statistics only. Tile coverage and stored byte counts stay unchanged.
+
 ### Optimize
+
+For MLT input, `optimize` writes MLT back to PMTiles v3. The default
+`layer+filter` mode evaluates style visibility and feature filters at each
+zoom. Intact layers keep their original encoded bytes. Only layers with
+a subset of features remaining are re-encoded. Use `--style-mode layer`
+to apply visibility rules alone, or `--drop-empty-tiles` to omit empty
+coordinates. Supported MLT compression modes are none, gzip and Brotli.
+
+For example, save this style as `roads.json` to select primary roads in
+Shortbread tiles. The example drops features with an unknown filter result,
+including those missing `kind`.
+
+```json
+{
+  "version": 8,
+  "sources": {"osm": {"type": "vector", "tiles": ["https://example.org/{z}/{x}/{y}.mlt"]}},
+  "layers": [{
+    "id": "primary", "type": "line", "source": "osm", "source-layer": "streets",
+    "filter": ["==", ["get", "kind"], "primary"]
+  }]
+}
+```
+
+```bash
+vt-optimizer optimize tokyo-mlt.pmtiles --style roads.json --unknown-filter drop --output roads.pmtiles
+vt-optimizer compare tokyo-mlt.pmtiles roads.pmtiles --include-layer-list
+```
 
 ```bash
 # style-based pruning (layer+filter)
@@ -99,6 +208,24 @@ vt-optimizer copy /path/to/tiles.mbtiles --output /path/to/tiles.copy.mbtiles
 ```
 
 ### Simplify
+
+Extract one XYZ tile into a new archive. For MLT in PMTiles v3, the output
+remains MLT with the original compression, feature IDs, properties and
+layer extents. Repeat `--layer` to select several layers or omit it to
+keep all layers. A positive `--tolerance` simplifies lines and polygon rings
+in tile coordinate units. Omit it to extract without simplifying.
+
+```bash
+vt-optimizer simplify tokyo-cosmotiler-shortbread.pmtiles \
+  --z 14 --x 14554 --y 6449 --layer streets --tolerance 1 \
+  --output streets.pmtiles
+vt-optimizer compare tokyo-cosmotiler-shortbread.pmtiles streets.pmtiles \
+  --tile 14/14554/6449
+```
+
+The command reports feature and vertex counts. Fewer vertices can still
+produce a larger compressed tile. Shared boundaries are simplified
+independently, so check for gaps or overlaps before using the result.
 
 ```bash
 # MBTiles: simplify a single tile (z/x/y) with tolerance

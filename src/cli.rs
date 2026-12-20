@@ -51,6 +51,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Compare PMTiles coverage, stored tile sizes and optional layer statistics.
+    Compare(CompareArgs),
     Inspect(InspectArgs),
     Optimize(OptimizeArgs),
     Simplify(SimplifyArgs),
@@ -154,6 +156,8 @@ pub struct InspectArgs {
     /// Include per-layer stats (expensive; requires reading and decoding tiles).
     #[arg(long, default_value_t = false)]
     pub include_layer_list: bool,
+    #[command(flatten)]
+    pub counts: crate::counting::CountOptions,
 
     /// Tile summary detail level (full or compact).
     #[arg(long, value_enum, default_value_t = TileInfoFormat::Full)]
@@ -288,4 +292,28 @@ pub enum TileSortArg {
 pub enum UnknownFilterMode {
     Keep,
     Drop,
+}
+
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    /// Baseline PMTiles archive.
+    pub a: PathBuf,
+    /// Candidate PMTiles archive. Deltas are B minus A.
+    pub b: PathBuf,
+    /// Restrict tile statistics to a zoom level.
+    #[arg(short='z',long,value_parser=clap::value_parser!(u8).range(0..=31))]
+    pub zoom: Option<u8>,
+    /// Compare a single z/x/y, including its layers.
+    #[arg(long, conflicts_with = "zoom")]
+    pub tile: Option<String>,
+    /// Decode the selected MVT/MLT tiles to compare layer counts.
+    #[arg(long)]
+    pub include_layer_list: bool,
+    #[command(flatten)]
+    pub counts: crate::counting::CountOptions,
+    /// Maximum examples per category.
+    #[arg(long, default_value_t = 10)]
+    pub topn: usize,
+    #[arg(long,default_value="text",value_parser=["text","json"])]
+    pub report_format: String,
 }

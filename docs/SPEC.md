@@ -92,7 +92,13 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 * PMTiles は「単一ファイルのタイルアーカイブ」で、一般にリモート Range を想定した設計だが、本仕様では **ローカルファイルとして読み書き** する。
 * PMTiles は **read-only 形式**であり、原則「in-place 更新」ではなく「再生成」になる。
 
-### 3.3 タイルデータ（MVT）
+### 3.3 タイルデータ（MVT / MLT）
+
+* `inspect`、`compare`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
+* `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
+* PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
+* MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換は対象外。
+
 
 * `.mvt` / `.pbf` は Protocol Buffers ベース。
 * extent 4096 は事実上の標準として扱い、互換性を優先する。
@@ -116,6 +122,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 
 `<command>`:
 
+* `compare` : PMTiles v3 同士の比較
 * `inspect` : 統計・分布・サンプリング
 * `optimize`: style ベース最適化（レイヤー削除 + feature 削除）
 * `simplify`: ジオメトリ簡略化
@@ -176,9 +183,25 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
   * `--histogram-buckets 10`（デフォルト 10）
   * `--topn <k>`: 最大タイル（サイズ）上位 k 件（z/x/y、bytes、layer count 等）
   * `--sample <count|ratio>`: サンプリングは **ズームごと**に適用する
-  * `--include-layer-list`: レイヤー統計を出力する（明示指定がない場合は省略）
+  * `--include-layer-list`: レイヤー統計を出力する。
+
+#### inspect と compare のレイヤー集計オプション
+
+以下は単独でも併用でもレイヤー統計を有効にする。指定しない場合はバッファを含む従来の集計・出力を維持する。タイル数と格納バイト数には影響しない。
+
+* `--in-tile-only`（別名 `--in-tile`）では点の x、y がともに `[0, extent)` の場合に数える。線と面はパートごとに外接矩形を求め、各軸で最大値が 0 より大きく最小値が extent 未満なら数える。面の判定には外周だけを使う。対象パートが 1 つ以上ある地物とその属性を 1 回数え、頂点は対象パートのものだけを数える。
+* `--parts` は複数の点、線、面を個別に数える。内周は独立のパートに含めない。`inspect` の JSON には `part_count`、`compare` には `parts_a` と `parts_b` を追加する。
+* `--length`（別名 `--line-length`）は線の各区間のユークリッド距離に `256 / extent` を掛けて合計する。面の周長は含めない。`--in-tile-only` 併用時は区間の中点が両軸とも `[0, extent)` にある場合だけ全長を加算する。中点や地物単位の長さは整数に丸めない。JSON の単位は px で、項目は `line_length_px` または `line_length_px_a` と `line_length_px_b`。
+* `inspect` はファイル単位の `file_layers` が対象で、単一タイルの `tile_summary` は従来通り。新オプションを指定した NDJSON では `type=layer` の各行の `layer` に集計値を出力する。`compare --tile` は指定座標で同じ集計を行う。
 
 ### 4.5 optimize
+
+MLT の場合、入力と同じタイル形式・圧縮方式（非圧縮、gzip、Brotli）で PMTiles に書き出す。
+
+* `layer` と `vt-compat` はレイヤーの可視性を、既定の `layer+filter` は地物のフィルターも評価する。判定不能時は `--unknown-filter keep|drop` に従う。
+* 残す地物が一部の場合のみ MLT に再エンコードする。地物 ID、座標、extent、属性を維持し、変更のないレイヤーは元のバイト列を使う。
+* 複数のズームをまたぐ連続タイルはズームごとに評価する。既定では空になったタイルの座標も保持し、`--drop-empty-tiles` 指定時に除外する。
+* 出力タイルからズーム範囲を再計算し、`vector_layers` の削除済みレイヤーと古い `tilestats` を除く。出力ディレクトリにタイル本体の一時ファイルと完成版を作成する。
 
 入力：tileset + style JSON（任意）
 出力：tileset（入力と同一フォーマットのみ）
@@ -206,16 +229,24 @@ style 解釈はユーザーが選べる：
 
 ### 4.6 simplify
 
-* まずは vt-optimizer と挙動を乖離させない方針（実装速度優先）
-* 単位：基本は `source-layer` 単位（MVT layer 名）
-* オプション例：
-
-  * `--layer <name>`（複数可）
-  * `--tolerance <float>`（既定は小さめ、または必須）
-  * `--preserve-topology <bool>`（初期は false でも可）
-* 実装は SDK 側の抽象（SimplifyEngine trait）で差し替え可能にする
+* `--z`、`--x`、`--y` で指定した 1 タイルだけを出力する。`--layer` は複数指定でき、省略時は全レイヤーを残す。
+* `--tolerance` はレイヤーのタイル座標単位。省略時または 0 以下では簡略化しない。正の値では距離による間引きと Douglas–Peucker 法を線とポリゴンの各リングに適用する。点は変更しない。
+* 簡略化で面積がゼロになるリングや向きが反転するリングは元の形状を残す。隣接地物間のトポロジーは保証しない。
+* MLT は PMTiles v3 のまま出力し、元の圧縮方式、地物 ID、属性、レイヤーごとの extent を維持する。変更のないレイヤーは元のバイト列を使う。出力ヘッダーの地理範囲と中心は指定した XYZ タイルに合わせる。
+* 選択したレイヤーの地物数と処理前後の頂点数を標準出力に表示する。
 
 ---
+
+### 4.7 compare
+
+`vt-optimizer compare a.pmtiles b.pmtiles` で A を基準に B との差（B − A）を表示する。
+
+* ファイル全体のサイズと、XYZ ごとの格納バイト数を区別する。後者は同じデータを参照する座標も個別に数える。
+* ディレクトリをタイル ID 順に照合し、共通座標と片方だけの座標をズーム別に集計する。既定ではタイル本体を読まない。
+* `--topn N` は片方だけにある座標の例と、共通座標のサイズ差の絶対値上位を各 N 件まで表示する（既定 10、0 で省略）。
+* `--zoom Z` と `--tile Z/X/Y` は排他的。対象を限定してもファイルサイズは全体を示す。
+* `--include-layer-list` または `--tile` で MLT / MVT をデコードし、各入力で選択された全座標の地物数と頂点数をレイヤー名ごとに比較する。属性や形状の同一性は判定しない。
+* `--report-format text|json`（既定 text）。差があっても比較成功時は終了コード 0 とする。
 
 ## 5. Style 解釈仕様（Mapbox / MapLibre）
 

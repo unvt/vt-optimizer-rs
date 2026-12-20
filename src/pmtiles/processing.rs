@@ -1,257 +1,32 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::time::Duration;
-
+use crate::counting::CountOptions;
+use crate::mbtiles::{
+    HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, encode_tile_payload,
+    prune_tile_layers, simplify_tile_payload,
+};
+use crate::pmtiles::{
+    LayerAccum, StatAccum,
+    algo::{
+        build_header, decode_directory, encode_directory, histogram_bucket_index_pmtiles,
+        splitmix64, tile_id_from_xyz, tile_id_to_xyz,
+    },
+    build_header_with_metadata, progress_for_phase,
+    types::{Entry, HEADER_SIZE, Header, MAGIC, ProgressTracker, VERSION},
+};
 use anyhow::{Context, Result};
 use brotli::{CompressorWriter, Decompressor};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use hilbert_2d::{Variant, h2xy_discrete, xy2h_discrete};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use mvt_reader::Reader;
 use rusqlite::Connection;
 use serde_json::Value;
-use varint_rs::{VarintReader, VarintWriter};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
-use crate::mbtiles::{
-    HistogramBucket, InspectOptions, MbtilesReport, MbtilesStats, MbtilesZoomStats, PruneStats,
-    SimplifyStats, TileCoord, TileListOptions, TileSort, TopTile, ZoomHistogram, count_vertices,
-    encode_tile_payload, format_property_value, prune_tile_layers, simplify_tile_payload,
-};
-
-const HEADER_SIZE: usize = 127;
-const MAGIC: &[u8; 7] = b"PMTiles";
-const VERSION: u8 = 3;
-const EMPTY_TILE_MAX_BYTES: u64 = 50;
-
-fn histogram_bucket_index_pmtiles(
-    value: u64,
-    min_len: Option<u64>,
-    max_len: Option<u64>,
-    buckets: usize,
-) -> Option<usize> {
-    if buckets == 0 {
-        return None;
-    }
-    let min_len = min_len?;
-    let max_len = max_len?;
-    if min_len > max_len {
-        return None;
-    }
-    let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
-    let mut bucket = ((value.saturating_sub(min_len)) / bucket_size) as usize;
-    if bucket >= buckets {
-        bucket = buckets - 1;
-    }
-    Some(bucket)
-}
-
-fn make_progress_bar(total: u64) -> ProgressBar {
-    let bar = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr_with_hz(10));
-    bar.set_style(
-        ProgressStyle::with_template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} {msg}")
-            .unwrap()
-            .progress_chars("=>-"),
-    );
-    bar.enable_steady_tick(Duration::from_millis(200));
-    bar
-}
-
-fn make_spinner(message: &str) -> ProgressBar {
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_draw_target(ProgressDrawTarget::stderr_with_hz(20));
-    spinner.set_style(
-        ProgressStyle::with_template("{spinner:.cyan} {msg} ({pos} tiles processed)")
-            .unwrap()
-            .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
-    );
-    spinner.set_message(message.to_string());
-    spinner.enable_steady_tick(Duration::from_millis(80));
-    spinner
-}
-
-struct ProgressTracker {
-    bar: ProgressBar,
-    total: u64,
-    is_bar: bool,
-    processed: u64,
-}
-
-impl ProgressTracker {
-    fn new(message: &str, total: u64, use_bar: bool) -> Self {
-        let bar = if use_bar && total > 0 {
-            let bar = make_progress_bar(total);
-            bar.set_message(message.to_string());
-            bar
-        } else {
-            make_spinner(message)
-        };
-        Self {
-            bar,
-            total,
-            is_bar: use_bar && total > 0,
-            processed: 0,
-        }
-    }
-
-    fn inc(&mut self, delta: u64) {
-        self.processed = self.processed.saturating_add(delta);
-        if self.is_bar {
-            let cap = self.total.saturating_sub(1);
-            let pos = self.processed.min(cap);
-            self.bar.set_position(pos);
-        } else {
-            self.bar.inc(delta);
-        }
-    }
-
-    fn finish(self) {
-        if self.is_bar {
-            self.bar.set_position(self.total);
-        }
-        self.bar.finish_and_clear();
-    }
-}
-
-fn progress_for_phase(
-    message: &str,
-    total: u64,
-    use_bar: bool,
-    no_progress: bool,
-) -> Option<ProgressTracker> {
-    if no_progress {
-        None
-    } else {
-        Some(ProgressTracker::new(message, total, use_bar))
-    }
-}
-#[derive(Debug, Clone)]
-struct Header {
-    root_offset: u64,
-    root_length: u64,
-    metadata_offset: u64,
-    metadata_length: u64,
-    leaf_offset: u64,
-    leaf_length: u64,
-    data_offset: u64,
-    data_length: u64,
-    n_addressed_tiles: u64,
-    n_tile_entries: u64,
-    n_tile_contents: u64,
-    clustered: u8,
-    internal_compression: u8,
-    tile_compression: u8,
-    tile_type: u8,
-    min_zoom: u8,
-    max_zoom: u8,
-    min_longitude: i32,
-    min_latitude: i32,
-    max_longitude: i32,
-    max_latitude: i32,
-    center_zoom: u8,
-    center_longitude: i32,
-    center_latitude: i32,
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    tile_id: u64,
-    offset: u64,
-    length: u32,
-    run_length: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StatAccum {
-    tile_count: u64,
-    total_bytes: u64,
-    max_bytes: u64,
-}
-
-struct LayerAccum {
-    feature_count: u64,
-    vertex_count: u64,
-    property_keys: HashSet<String>,
-    property_values: HashSet<String>,
-}
-
-impl StatAccum {
-    fn add_tile(&mut self, length: u64) {
-        self.tile_count += 1;
-        self.total_bytes += length;
-        self.max_bytes = self.max_bytes.max(length);
-    }
-
-    fn into_stats(self) -> MbtilesStats {
-        let avg_bytes = if self.tile_count == 0 {
-            0
-        } else {
-            self.total_bytes / self.tile_count
-        };
-        MbtilesStats {
-            tile_count: self.tile_count,
-            total_bytes: self.total_bytes,
-            max_bytes: self.max_bytes,
-            avg_bytes,
-        }
-    }
-}
-
-fn ensure_pmtiles_path(path: &Path) -> Result<()> {
-    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("pmtiles") {
-        Ok(())
-    } else {
-        anyhow::bail!("only .pmtiles paths are supported in v0.0.3");
-    }
-}
-
-fn ensure_mbtiles_path(path: &Path) -> Result<()> {
-    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("mbtiles") {
-        Ok(())
-    } else {
-        anyhow::bail!("only .mbtiles paths are supported in v0.0.3");
-    }
-}
-
-fn tile_id_from_xyz(z: u8, x: u32, y: u32) -> u64 {
-    if z == 0 {
-        return 0;
-    }
-    let order = z as usize;
-    let hilbert = xy2h_discrete(x as usize, y as usize, order, Variant::Hilbert) as u64;
-    let base_id = (pow4(z) - 1) / 3;
-    base_id + hilbert
-}
-
-fn tile_id_to_xyz(tile_id: u64) -> (u8, u32, u32) {
-    if tile_id == 0 {
-        return (0, 0, 0);
-    }
-    let mut z = 1u8;
-    loop {
-        let base_id = (pow4(z) - 1) / 3;
-        let next_base = (pow4(z + 1) - 1) / 3;
-        if tile_id < next_base {
-            let idx = tile_id - base_id;
-            let (x, y) = h2xy_discrete(idx as usize, z as usize, Variant::Hilbert);
-            return (z, x as u32, y as u32);
-        }
-        z += 1;
-    }
-}
-
-fn pow4(z: u8) -> u64 {
-    1u64 << (2 * (z as u64))
-}
-
-fn include_sample(index: u64, total: u64, sample: Option<&crate::mbtiles::SampleSpec>) -> bool {
+pub fn include_sample(index: u64, total: u64, sample: Option<&crate::mbtiles::SampleSpec>) -> bool {
     match sample {
         None => true,
         Some(crate::mbtiles::SampleSpec::Count(count)) => index <= *count,
@@ -269,231 +44,18 @@ fn include_sample(index: u64, total: u64, sample: Option<&crate::mbtiles::Sample
     }
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    z ^ (z >> 31)
+pub fn read_u8(input: &mut &[u8]) -> Result<u8> {
+    if input.is_empty() {
+        anyhow::bail!("unexpected EOF");
+    }
+    let value = input[0];
+    *input = &input[1..];
+    Ok(value)
 }
 
-fn encode_directory(entries: &[Entry]) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    buf.write_usize_varint(entries.len())?;
-
-    let mut last_tile_id = 0u64;
-    for entry in entries {
-        let delta = entry.tile_id - last_tile_id;
-        buf.write_u64_varint(delta)?;
-        last_tile_id = entry.tile_id;
-    }
-
-    for entry in entries {
-        buf.write_u32_varint(entry.run_length)?;
-    }
-
-    for entry in entries {
-        buf.write_u32_varint(entry.length)?;
-    }
-
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx == 0 {
-            buf.write_u64_varint(entry.offset + 1)?;
-        } else {
-            let prev = &entries[idx - 1];
-            let expected = prev.offset + prev.length as u64;
-            if entry.offset == expected {
-                buf.write_u64_varint(0)?;
-            } else {
-                buf.write_u64_varint(entry.offset + 1)?;
-            }
-        }
-    }
-
-    Ok(buf)
-}
-
-fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
-    let n_entries = data.read_usize_varint()?;
-    let mut entries = vec![
-        Entry {
-            tile_id: 0,
-            offset: 0,
-            length: 0,
-            run_length: 0,
-        };
-        n_entries
-    ];
-
-    let mut next_tile_id = 0u64;
-    for entry in entries.iter_mut() {
-        next_tile_id += data.read_u64_varint()?;
-        entry.tile_id = next_tile_id;
-    }
-
-    for entry in entries.iter_mut() {
-        entry.run_length = data.read_u32_varint()?;
-    }
-
-    for entry in entries.iter_mut() {
-        entry.length = data.read_u32_varint()?;
-    }
-
-    let mut last_entry: Option<Entry> = None;
-    for entry in entries.iter_mut() {
-        let offset = data.read_u64_varint()?;
-        entry.offset = if offset == 0 {
-            let prev = last_entry.as_ref().context("invalid directory entry")?;
-            prev.offset + prev.length as u64
-        } else {
-            offset - 1
-        };
-        last_entry = Some(entry.clone());
-    }
-
-    Ok(entries)
-}
-
-fn build_header(
-    root_length: u64,
-    data_length: u64,
-    tile_count: u64,
-    min_zoom: u8,
-    max_zoom: u8,
-) -> Header {
-    Header {
-        root_offset: HEADER_SIZE as u64,
-        root_length,
-        metadata_offset: 0,
-        metadata_length: 0,
-        leaf_offset: 0,
-        leaf_length: 0,
-        data_offset: HEADER_SIZE as u64 + root_length,
-        data_length,
-        n_addressed_tiles: tile_count,
-        n_tile_entries: tile_count,
-        n_tile_contents: tile_count,
-        clustered: 0,
-        internal_compression: 1,
-        tile_compression: 1,
-        tile_type: 0,
-        min_zoom,
-        max_zoom,
-        min_longitude: (-180.0 * 10_000_000.0) as i32,
-        min_latitude: (-85.0 * 10_000_000.0) as i32,
-        max_longitude: (180.0 * 10_000_000.0) as i32,
-        max_latitude: (85.0 * 10_000_000.0) as i32,
-        center_zoom: 0,
-        center_longitude: 0,
-        center_latitude: 0,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_header_with_metadata(
-    root_length: u64,
-    metadata_length: u64,
-    data_length: u64,
-    tile_count: u64,
-    min_zoom: u8,
-    max_zoom: u8,
-    internal_compression: u8,
-    tile_compression: u8,
-    tile_type: u8,
-) -> Header {
-    let root_offset = HEADER_SIZE as u64;
-    let metadata_offset = if metadata_length == 0 {
-        0
-    } else {
-        root_offset + root_length
-    };
-    let data_offset = if metadata_length == 0 {
-        root_offset + root_length
-    } else {
-        metadata_offset + metadata_length
-    };
-    Header {
-        root_offset,
-        root_length,
-        metadata_offset,
-        metadata_length,
-        leaf_offset: 0,
-        leaf_length: 0,
-        data_offset,
-        data_length,
-        n_addressed_tiles: tile_count,
-        n_tile_entries: tile_count,
-        n_tile_contents: tile_count,
-        clustered: 0,
-        internal_compression,
-        tile_compression,
-        tile_type,
-        min_zoom,
-        max_zoom,
-        min_longitude: (-180.0 * 10_000_000.0) as i32,
-        min_latitude: (-85.0 * 10_000_000.0) as i32,
-        max_longitude: (180.0 * 10_000_000.0) as i32,
-        max_latitude: (85.0 * 10_000_000.0) as i32,
-        center_zoom: 0,
-        center_longitude: 0,
-        center_latitude: 0,
-    }
-}
-
-fn write_header(mut file: &File, header: &Header) -> Result<()> {
-    let mut buf = Vec::with_capacity(HEADER_SIZE);
-    buf.extend_from_slice(MAGIC);
-    buf.push(VERSION);
-
-    for value in [
-        header.root_offset,
-        header.root_length,
-        header.metadata_offset,
-        header.metadata_length,
-        header.leaf_offset,
-        header.leaf_length,
-        header.data_offset,
-        header.data_length,
-    ] {
-        buf.extend_from_slice(&value.to_le_bytes());
-    }
-
-    for value in [
-        header.n_addressed_tiles,
-        header.n_tile_entries,
-        header.n_tile_contents,
-    ] {
-        buf.extend_from_slice(&value.to_le_bytes());
-    }
-
-    buf.push(header.clustered);
-    buf.push(header.internal_compression);
-    buf.push(header.tile_compression);
-    buf.push(header.tile_type);
-    buf.push(header.min_zoom);
-    buf.push(header.max_zoom);
-    buf.extend_from_slice(&header.min_longitude.to_le_bytes());
-    buf.extend_from_slice(&header.min_latitude.to_le_bytes());
-    buf.extend_from_slice(&header.max_longitude.to_le_bytes());
-    buf.extend_from_slice(&header.max_latitude.to_le_bytes());
-    buf.push(header.center_zoom);
-    buf.extend_from_slice(&header.center_longitude.to_le_bytes());
-    buf.extend_from_slice(&header.center_latitude.to_le_bytes());
-
-    if buf.len() != HEADER_SIZE {
-        anyhow::bail!("invalid header size: {}", buf.len());
-    }
-
-    file.seek(SeekFrom::Start(0)).context("seek header")?;
-    file.write_all(&buf).context("write header")?;
-    Ok(())
-}
-
-fn read_header(mut file: &File) -> Result<Header> {
-    let mut buf = vec![0u8; HEADER_SIZE];
-    file.seek(SeekFrom::Start(0)).context("seek header")?;
-    file.read_exact(&mut buf).context("read header")?;
-
+pub fn read_header(mut x: &File) -> Result<Header> {
+    let mut buf = [0u8; HEADER_SIZE];
+    x.read_exact(&mut buf).context("read header")?;
     if &buf[0..MAGIC.len()] != MAGIC {
         anyhow::bail!("invalid PMTiles magic");
     }
@@ -566,16 +128,57 @@ fn read_header(mut file: &File) -> Result<Header> {
     })
 }
 
-fn read_u8(input: &mut &[u8]) -> Result<u8> {
-    if input.is_empty() {
-        anyhow::bail!("unexpected EOF");
+pub fn write_header(mut file: &File, header: &Header) -> Result<()> {
+    let mut buf = Vec::with_capacity(HEADER_SIZE);
+    buf.write_all(MAGIC)?;
+    buf.write_all(&[VERSION])?;
+
+    let write_u64 = |v: u64, b: &mut Vec<u8>| -> Result<()> {
+        b.write_all(&v.to_le_bytes())?;
+        Ok(())
+    };
+    let write_i32 = |v: i32, b: &mut Vec<u8>| -> Result<()> {
+        b.write_all(&v.to_le_bytes())?;
+        Ok(())
+    };
+
+    write_u64(header.root_offset, &mut buf)?;
+    write_u64(header.root_length, &mut buf)?;
+    write_u64(header.metadata_offset, &mut buf)?;
+    write_u64(header.metadata_length, &mut buf)?;
+    write_u64(header.leaf_offset, &mut buf)?;
+    write_u64(header.leaf_length, &mut buf)?;
+    write_u64(header.data_offset, &mut buf)?;
+    write_u64(header.data_length, &mut buf)?;
+    write_u64(header.n_addressed_tiles, &mut buf)?;
+    write_u64(header.n_tile_entries, &mut buf)?;
+    write_u64(header.n_tile_contents, &mut buf)?;
+
+    buf.push(header.clustered);
+    buf.push(header.internal_compression);
+    buf.push(header.tile_compression);
+    buf.push(header.tile_type);
+    buf.push(header.min_zoom);
+    buf.push(header.max_zoom);
+    write_i32(header.min_longitude, &mut buf)?;
+    write_i32(header.min_latitude, &mut buf)?;
+    write_i32(header.max_longitude, &mut buf)?;
+    write_i32(header.max_latitude, &mut buf)?;
+    buf.push(header.center_zoom);
+    write_i32(header.center_longitude, &mut buf)?;
+    write_i32(header.center_latitude, &mut buf)?;
+
+    // Pad to HEADER_SIZE
+    while buf.len() < HEADER_SIZE {
+        buf.push(0);
     }
-    let value = input[0];
-    *input = &input[1..];
-    Ok(value)
+
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&buf)?;
+    Ok(())
 }
 
-fn read_metadata_section(mut file: &File, header: &Header) -> Result<BTreeMap<String, String>> {
+pub fn read_metadata_section(mut file: &File, header: &Header) -> Result<BTreeMap<String, String>> {
     if header.metadata_length == 0 {
         return Ok(BTreeMap::new());
     }
@@ -600,7 +203,7 @@ fn read_metadata_section(mut file: &File, header: &Header) -> Result<BTreeMap<St
     Ok(metadata)
 }
 
-fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<Vec<u8>> {
+pub fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<Vec<u8>> {
     if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = GzDecoder::new(data.as_slice());
         let mut decoded = Vec::new();
@@ -623,7 +226,7 @@ fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<Vec<
                 .context("decode gzip metadata")?;
             Ok(decoded)
         }
-        2 => {
+        2 | 3 => {
             let mut decoder = Decompressor::new(data.as_slice(), 4096);
             let mut decoded = Vec::new();
             decoder
@@ -635,7 +238,7 @@ fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<Vec<
     }
 }
 
-fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Vec<u8>> {
+pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Vec<u8>> {
     match internal_compression {
         0 => Ok(data.to_vec()),
         1 => {
@@ -659,7 +262,7 @@ fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Vec<u8
     }
 }
 
-fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
+pub fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
     if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = GzDecoder::new(data);
         let mut decoded = Vec::new();
@@ -671,7 +274,7 @@ fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<
     match tile_compression {
         0 => Ok(data.to_vec()),
         1 => Ok(data.to_vec()),
-        2 => {
+        2 | 3 => {
             let mut decoder = Decompressor::new(data, 4096);
             let mut decoded = Vec::new();
             decoder
@@ -683,7 +286,7 @@ fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<
     }
 }
 
-fn encode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
+pub fn encode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
     match tile_compression {
         0 => Ok(data.to_vec()),
         1 => encode_tile_payload(data, true),
@@ -699,7 +302,7 @@ fn encode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<
     }
 }
 
-fn read_directory_section(
+pub fn read_directory_section(
     mut file: &File,
     header: &Header,
     offset: u64,
@@ -717,7 +320,7 @@ fn read_directory_section(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_tile_counts(
+pub fn accumulate_tile_counts(
     file: &File,
     header: &Header,
     entries: &[Entry],
@@ -779,7 +382,7 @@ fn accumulate_tile_counts(
             if max_tile_bytes > 0 && length > max_tile_bytes {
                 *over_limit_tiles += 1;
             }
-            if length <= EMPTY_TILE_MAX_BYTES {
+            if length <= crate::mbtiles::EMPTY_TILE_MAX_BYTES {
                 *empty_tiles += 1;
             }
             *min_len = Some(min_len.map_or(length, |min| min.min(length)));
@@ -800,7 +403,7 @@ fn accumulate_tile_counts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_histogram_from_entries(
+pub fn build_histogram_from_entries(
     file: &File,
     header: &Header,
     entries: &[Entry],
@@ -871,11 +474,7 @@ fn build_histogram_from_entries(
         };
         accum_count += counts[i];
         accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
+        let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
         let pct_tiles = if total_tiles_used == 0 {
             0.0
         } else {
@@ -917,7 +516,7 @@ fn build_histogram_from_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_zoom_histograms_from_entries(
+pub fn build_zoom_histograms_from_entries(
     file: &File,
     header: &Header,
     entries: &[Entry],
@@ -1021,11 +620,7 @@ fn build_zoom_histograms_from_entries(
             };
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
-            let running_avg = if accum_count == 0 {
-                0
-            } else {
-                accum_bytes / accum_count
-            };
+            let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
             let pct_tiles = if accum.used_tiles == 0 {
                 0.0
             } else {
@@ -1072,7 +667,7 @@ fn build_zoom_histograms_from_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_top_tiles_from_entries(
+pub fn collect_top_tiles_from_entries(
     file: &File,
     header: &Header,
     entries: &[Entry],
@@ -1144,10 +739,9 @@ fn collect_top_tiles_from_entries(
                     let list_options = list_options.expect("list options");
                     if bucket_tiles.len() > list_options.limit {
                         if list_options.sort == TileSort::Size {
-                            bucket_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                            bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
                         } else {
-                            bucket_tiles
-                                .sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                            bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
                         }
                         bucket_tiles.truncate(list_options.limit);
                     }
@@ -1160,20 +754,54 @@ fn collect_top_tiles_from_entries(
         .into_iter()
         .map(|Reverse((bytes, zoom, x, y))| TopTile { zoom, x, y, bytes })
         .collect::<Vec<_>>();
-    top_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    top_tiles.sort_by_key(|tile| Reverse(tile.bytes));
 
     Ok((top_tiles, bucket_tiles))
 }
 
-fn build_file_layer_list_pmtiles(
+const TILE_TYPE_MLT: u8 = 0x06;
+
+pub(crate) fn accumulate_layers(
+    map: &mut BTreeMap<String, LayerAccum>,
+    tile_type: u8,
+    payload: Vec<u8>,
+    selected: u64,
+    counts: CountOptions,
+) -> Result<()> {
+    if tile_type == TILE_TYPE_MLT {
+        return super::mlt::accumulate(map, &payload, selected, counts).context("decode MLT tile");
+    }
+    crate::counting::accumulate_mvt(map, payload, selected, counts)
+}
+
+pub fn build_file_layer_list_pmtiles(
+    file: &File,
+    header: &Header,
+    entries: &[Entry],
+    options: &InspectOptions,
+    total_tiles: u64,
+    progress: Option<&mut ProgressTracker>,
+) -> Result<Vec<crate::mbtiles::FileLayerSummary>> {
+    counted_layers(
+        file,
+        header,
+        entries,
+        options,
+        total_tiles,
+        progress,
+        CountOptions::default(),
+    )
+}
+fn counted_layers(
     mut file: &File,
     header: &Header,
     entries: &[Entry],
     options: &InspectOptions,
     total_tiles: u64,
     mut progress: Option<&mut ProgressTracker>,
+    counts: CountOptions,
 ) -> Result<Vec<crate::mbtiles::FileLayerSummary>> {
-    if !options.include_layer_list {
+    if !options.include_layer_list && !counts.enabled() {
         return Ok(Vec::new());
     }
 
@@ -1220,52 +848,140 @@ fn build_file_layer_list_pmtiles(
                 .context("seek tile data")?;
             file.read_exact(&mut data).context("read tile data")?;
             let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
-            let reader =
-                Reader::new(payload).map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-            let layers = reader
-                .get_layer_metadata()
-                .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-            for layer in layers {
-                let entry = map.entry(layer.name.clone()).or_insert_with(|| LayerAccum {
-                    feature_count: 0,
-                    vertex_count: 0,
-                    property_keys: HashSet::new(),
-                    property_values: HashSet::new(),
-                });
-                entry.feature_count += (layer.feature_count as u64) * selected;
-                let features = reader
-                    .get_features(layer.layer_index)
-                    .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-                for feature in features {
-                    entry.vertex_count += (count_vertices(&feature.geometry) as u64) * selected;
-                    if let Some(props) = feature.properties {
-                        for (key, value) in props {
-                            entry.property_keys.insert(key.clone());
-                            entry.property_values.insert(format_property_value(&value));
-                        }
-                    }
-                }
-            }
+            accumulate_layers(&mut map, header.tile_type, payload, selected, counts)?;
         }
     }
 
     let mut result = map
         .into_iter()
-        .map(|(name, accum)| crate::mbtiles::FileLayerSummary {
-            name,
-            vertex_count: accum.vertex_count,
-            feature_count: accum.feature_count,
-            property_key_count: accum.property_keys.len(),
-            property_value_count: accum.property_values.len(),
-        })
+        .map(|(name, accum)| accum.summary(name, counts))
         .collect::<Vec<_>>();
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
 }
 
+pub fn ensure_pmtiles_path(path: &Path) -> Result<()> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("pmtiles") {
+        Ok(())
+    } else {
+        anyhow::bail!("only .pmtiles paths are supported in v0.0.3");
+    }
+}
+
+pub fn ensure_mbtiles_path(path: &Path) -> Result<()> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("mbtiles") {
+        Ok(())
+    } else {
+        anyhow::bail!("only .mbtiles paths are supported");
+    }
+}
+
+fn read_target_tile(
+    mut file: &File,
+    header: &Header,
+    mut entries: Vec<Entry>,
+    coord: TileCoord,
+) -> Result<(u64, Vec<u8>)> {
+    anyhow::ensure!(
+        coord.zoom <= 31 && coord.x < (1u32 << coord.zoom) && coord.y < (1u32 << coord.zoom),
+        "invalid tile coordinates"
+    );
+    let id = tile_id_from_xyz(coord.zoom, coord.x, coord.y);
+    // PMTiles v3 directories are sorted by the first tile ID in each range.
+    for _ in 0..4 {
+        let end = entries.partition_point(|e| e.tile_id <= id);
+        let Some(entry) = entries[..end].last() else {
+            break;
+        };
+        if entry.run_length == 0 {
+            entries = read_directory_section(
+                file,
+                header,
+                header.leaf_offset + entry.offset,
+                entry.length.into(),
+            )?;
+        } else if id - entry.tile_id < u64::from(entry.run_length) {
+            let mut data = vec![0; entry.length as usize];
+            file.seek(SeekFrom::Start(header.data_offset + entry.offset))?;
+            file.read_exact(&mut data).context("read tile data")?;
+            return Ok((id, data));
+        } else {
+            break;
+        }
+    }
+    anyhow::bail!(
+        "tile not found: z={} x={} y={}",
+        coord.zoom,
+        coord.x,
+        coord.y
+    )
+}
+
+fn inspect_tile(
+    file: &File,
+    header: &Header,
+    entries: Vec<Entry>,
+    options: &InspectOptions,
+) -> Result<TileSummary> {
+    let coord = options.tile.context("tile summary requires coordinates")?;
+    let (_, data) = read_target_tile(file, header, entries, coord)?;
+    let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
+    let mut map = BTreeMap::new();
+    accumulate_layers(
+        &mut map,
+        header.tile_type,
+        payload,
+        1,
+        CountOptions::default(),
+    )?;
+    let mut keys = HashSet::new();
+    let mut values = HashSet::new();
+    let mut layers = Vec::new();
+    for (name, layer) in map {
+        if !options.layers.is_empty() && !options.layers.contains(&name) {
+            continue;
+        }
+        let mut property_keys: Vec<_> = layer.property_keys.into_iter().collect();
+        property_keys.sort();
+        keys.extend(property_keys.iter().cloned());
+        let property_value_count = layer.property_values.len();
+        values.extend(layer.property_values);
+        layers.push(LayerSummary {
+            name,
+            feature_count: layer.feature_count as usize,
+            vertex_count: layer.vertex_count,
+            property_key_count: property_keys.len(),
+            property_keys,
+            property_value_count,
+        });
+    }
+    Ok(TileSummary {
+        zoom: coord.zoom,
+        x: coord.x,
+        y: coord.y,
+        tile_bytes: data.len() as u64,
+        layer_count: layers.len(),
+        total_features: layers.iter().map(|l| l.feature_count).sum(),
+        vertex_count: layers.iter().map(|l| l.vertex_count).sum(),
+        property_key_count: keys.len(),
+        property_value_count: values.len(),
+        layers,
+    })
+}
+
 pub fn inspect_pmtiles_with_options(
     path: &Path,
     options: &InspectOptions,
+) -> Result<MbtilesReport> {
+    inspect_pmtiles_with_counts(path, options, CountOptions::default())
+}
+
+pub fn inspect_pmtiles_with_counts(
+    path: &Path,
+    options: &InspectOptions,
+    counts: CountOptions,
 ) -> Result<MbtilesReport> {
     ensure_pmtiles_path(path)?;
     let file = File::open(path)
@@ -1394,7 +1110,7 @@ pub fn inspect_pmtiles_with_options(
     if let Some(progress) = histograms_by_zoom_progress {
         progress.finish();
     }
-    let mut layers_progress = if options.include_layer_list {
+    let mut layers_progress = if options.include_layer_list || counts.enabled() {
         progress_for_phase(
             "processing layers",
             total_estimate,
@@ -1404,13 +1120,14 @@ pub fn inspect_pmtiles_with_options(
     } else {
         None
     };
-    let mut file_layers = build_file_layer_list_pmtiles(
+    let mut file_layers = counted_layers(
         &file,
         &header,
         &root_entries,
         options,
         overall.tile_count,
         layers_progress.as_mut(),
+        counts,
     )?;
     if let Some(progress) = layers_progress {
         progress.finish();
@@ -1485,7 +1202,10 @@ pub fn inspect_pmtiles_with_options(
         top_tiles,
         bucket_count,
         bucket_tiles,
-        tile_summary: None,
+        tile_summary: options
+            .summary
+            .then(|| inspect_tile(&file, &header, root_entries, options))
+            .transpose()?,
         recommended_buckets,
         top_tile_summaries: Vec::new(),
     })
@@ -1498,12 +1218,39 @@ pub fn prune_pmtiles_layer_only(
     apply_filters: bool,
     keep_unknown_filters: bool,
 ) -> Result<PruneStats> {
+    prune_pmtiles_with_options(
+        input,
+        output,
+        style,
+        apply_filters,
+        keep_unknown_filters,
+        false,
+    )
+}
+
+pub fn prune_pmtiles_with_options(
+    input: &Path,
+    output: &Path,
+    style: &crate::style::MapboxStyle,
+    apply_filters: bool,
+    keep_unknown_filters: bool,
+    drop_empty_tiles: bool,
+) -> Result<PruneStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
     let header = read_header(&file).context("read header")?;
+    if header.tile_type == TILE_TYPE_MLT {
+        let pruner = super::mlt::Pruner {
+            style,
+            apply_filters,
+            keep_unknown: keep_unknown_filters,
+            retained: HashSet::new(),
+        };
+        return super::optimize_mlt::write(&file, header, output, pruner, drop_empty_tiles);
+    }
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
 
@@ -1556,7 +1303,7 @@ pub fn prune_pmtiles_layer_only(
         }
     }
 
-    tiles.sort_by(|a, b| a.0.cmp(&b.0));
+    tiles.sort_by_key(|a| a.0);
     let mut entries = Vec::with_capacity(tiles.len());
     let mut data_section = Vec::new();
     for (tile_id, data) in tiles.iter() {
@@ -1595,22 +1342,19 @@ pub fn prune_pmtiles_layer_only(
         header.tile_type,
     );
 
-    let file = File::create(output)
+    let mut file = File::create(output)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
-    write_header(&file, &header)?;
-
-    let mut file = file;
+    write_header(&file, &header).context("write header")?;
     file.seek(SeekFrom::Start(header.root_offset))
         .context("seek root directory")?;
     file.write_all(&dir_section)
         .context("write root directory")?;
 
-    if !metadata_bytes.is_empty() {
+    if header.metadata_length > 0 {
         file.seek(SeekFrom::Start(header.metadata_offset))
             .context("seek metadata")?;
         file.write_all(&metadata_bytes).context("write metadata")?;
     }
-
     file.seek(SeekFrom::Start(header.data_offset))
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;
@@ -1618,13 +1362,36 @@ pub fn prune_pmtiles_layer_only(
     Ok(stats)
 }
 
+// A single-tile archive should open on the selected XYZ tile, even if the
+// original archive was centered on a different continent.
+fn set_tile_bounds(header: &mut Header, coord: TileCoord) {
+    let scale = 2_f64.powi(i32::from(coord.zoom));
+    let x = f64::from(coord.x);
+    let y = f64::from(coord.y);
+    let longitude = |x: f64| ((x / scale * 360.0 - 180.0) * 1e7).round() as i32;
+    let latitude = |y: f64| {
+        ((std::f64::consts::PI * (1.0 - 2.0 * y / scale))
+            .sinh()
+            .atan()
+            .to_degrees()
+            * 1e7)
+            .round() as i32
+    };
+    header.min_longitude = longitude(x);
+    header.max_longitude = longitude(x + 1.0);
+    header.min_latitude = latitude(y + 1.0);
+    header.max_latitude = latitude(y);
+    header.center_longitude = longitude(x + 0.5);
+    header.center_latitude = latitude(y + 0.5);
+}
+
 pub fn simplify_pmtiles_tile(
     input: &Path,
     output: &Path,
-    coord: TileCoord,
+    coord: crate::mbtiles::TileCoord,
     layers: &[String],
     tolerance: Option<f64>,
-) -> Result<SimplifyStats> {
+) -> Result<crate::mbtiles::SimplifyStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
 
@@ -1633,51 +1400,38 @@ pub fn simplify_pmtiles_tile(
     let header = read_header(&file).context("read header")?;
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
-    let metadata = read_metadata_section(&file, &header)?;
-
-    let target_id = tile_id_from_xyz(coord.zoom, coord.x, coord.y);
-    let mut data: Option<Vec<u8>> = None;
-
-    let mut stack = vec![root_entries];
-    let mut file = file;
-    'search: while let Some(entries) = stack.pop() {
-        for entry in entries {
-            if entry.run_length == 0 {
-                if entry.length == 0 {
-                    continue;
-                }
-                let leaf_offset = header.leaf_offset + entry.offset;
-                let leaf_entries =
-                    read_directory_section(&file, &header, leaf_offset, entry.length as u64)?;
-                stack.push(leaf_entries);
-                continue;
-            }
-            let run = entry.run_length.max(1);
-            let end = entry.tile_id + run as u64;
-            if target_id < entry.tile_id || target_id >= end {
-                continue;
-            }
-            let data_offset = header.data_offset + entry.offset;
-            let mut buf = vec![0u8; entry.length as usize];
-            file.seek(SeekFrom::Start(data_offset))
-                .context("seek tile")?;
-            file.read_exact(&mut buf).context("read tile data")?;
-            data = Some(buf);
-            break 'search;
-        }
-    }
-
-    let Some(data) = data else {
-        anyhow::bail!(
-            "tile not found: z={} x={} y={}",
-            coord.zoom,
-            coord.x,
-            coord.y
-        );
-    };
-
+    let (target_id, data) = read_target_tile(&file, &header, root_entries, coord)?;
     let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
     let keep_layers: HashSet<String> = layers.iter().cloned().collect();
+    if header.tile_type == TILE_TYPE_MLT {
+        let mut header = header;
+        set_tile_bounds(&mut header, coord);
+        let mut retained = HashSet::new();
+        let (filtered, stats) =
+            super::mlt::simplify(&payload, &keep_layers, tolerance, &mut retained)
+                .context("simplify MLT tile")?;
+        let encoded = if filtered == payload {
+            data
+        } else {
+            super::optimize_mlt::compress(&filtered, header.tile_compression)?
+        };
+        let entry = Entry {
+            tile_id: target_id,
+            offset: 0,
+            length: encoded.len().try_into()?,
+            run_length: 1,
+        };
+        super::optimize_mlt::write_archive(
+            &file,
+            header,
+            output,
+            &retained,
+            &[entry],
+            encoded.as_slice(),
+        )?;
+        return Ok(stats);
+    }
+    let metadata = read_metadata_section(&file, &header)?;
     let (filtered, stats) = simplify_tile_payload(&payload, &keep_layers, tolerance)?;
     let tile_data = encode_tile_payload_pmtiles(&filtered, header.tile_compression)?;
 
@@ -1752,17 +1506,17 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     let mut min_zoom = u8::MAX;
     let mut max_zoom = u8::MIN;
     while let Some(row) = rows.next().context("read tile row")? {
-        let z: u8 = row.get(0)?;
-        let x: u32 = row.get(1)?;
-        let y: u32 = row.get(2)?;
-        let data: Vec<u8> = row.get(3)?;
+        let z: u8 = row.get::<_, u8>(0)?;
+        let x: u32 = row.get::<_, u32>(1)?;
+        let y: u32 = row.get::<_, u32>(2)?;
+        let data: Vec<u8> = row.get::<_, Vec<u8>>(3)?;
         min_zoom = min_zoom.min(z);
         max_zoom = max_zoom.max(z);
         let tile_id = tile_id_from_xyz(z, x, y);
         tiles.push((tile_id, data));
     }
 
-    tiles.sort_by(|a, b| a.0.cmp(&b.0));
+    tiles.sort_by_key(|a| a.0);
 
     let mut entries = Vec::with_capacity(tiles.len());
     let mut data_section = Vec::new();
@@ -1779,13 +1533,22 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     }
 
     let dir_bytes = encode_directory(&entries)?;
-    let header = build_header(
+    let mut header = build_header(
         dir_bytes.len() as u64,
         data_section.len() as u64,
         entries.len() as u64,
         if min_zoom == u8::MAX { 0 } else { min_zoom },
         if max_zoom == u8::MIN { 0 } else { max_zoom },
     );
+
+    if let Some((_, first_data)) = tiles.first() {
+        if first_data.starts_with(&[0x1f, 0x8b]) {
+            header.tile_compression = 1;
+        } else {
+            header.tile_compression = 0;
+        }
+    }
+    header.internal_compression = 0;
 
     let file = File::create(output)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;

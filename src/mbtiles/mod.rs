@@ -1,672 +1,28 @@
+use crate::counting::{CountOptions, LayerAccum, accumulate_mvt};
+use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use mvt_reader::Reader;
+use rayon::prelude::*;
+use rusqlite::{Connection, OpenFlags, params};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
-
-use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender, bounded};
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use geo_types::{
-    Coord, Geometry, Line, LineString, MultiLineString, MultiPoint, MultiPolygon, Polygon,
-};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use mvt::{GeomData, GeomEncoder, GeomType, Tile};
-use mvt_reader::Reader;
-use rayon::prelude::*;
-use rusqlite::{Connection, OpenFlags, params};
-use serde::Serialize;
 use tracing::warn;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MbtilesStats {
-    pub tile_count: u64,
-    pub total_bytes: u64,
-    pub max_bytes: u64,
-    pub avg_bytes: u64,
-}
+pub mod algo;
+pub mod processing;
+pub mod stats;
+pub mod types;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MbtilesZoomStats {
-    pub zoom: u8,
-    pub stats: MbtilesStats,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MbtilesReport {
-    pub metadata: BTreeMap<String, String>,
-    pub overall: MbtilesStats,
-    pub by_zoom: Vec<MbtilesZoomStats>,
-    pub empty_tiles: u64,
-    pub empty_ratio: f64,
-    pub over_limit_tiles: u64,
-    pub sampled: bool,
-    pub sample_total_tiles: u64,
-    pub sample_used_tiles: u64,
-    pub histogram: Vec<HistogramBucket>,
-    pub histograms_by_zoom: Vec<ZoomHistogram>,
-    pub file_layers: Vec<FileLayerSummary>,
-    pub top_tiles: Vec<TopTile>,
-    pub bucket_count: Option<u64>,
-    pub bucket_tiles: Vec<TopTile>,
-    pub tile_summary: Option<TileSummary>,
-    pub recommended_buckets: Vec<usize>,
-    pub top_tile_summaries: Vec<TileSummary>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SimplifyStats {
-    pub feature_count: u64,
-    pub vertices_before: u64,
-    pub vertices_after: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HistogramBucket {
-    pub min_bytes: u64,
-    pub max_bytes: u64,
-    pub count: u64,
-    pub total_bytes: u64,
-    pub running_avg_bytes: u64,
-    pub pct_tiles: f64,
-    pub pct_level_bytes: f64,
-    pub accum_pct_tiles: f64,
-    pub accum_pct_level_bytes: f64,
-    pub avg_near_limit: bool,
-    pub avg_over_limit: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ZoomHistogram {
-    pub zoom: u8,
-    pub buckets: Vec<HistogramBucket>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TopTile {
-    pub zoom: u8,
-    pub x: u32,
-    pub y: u32,
-    pub bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LayerSummary {
-    pub name: String,
-    pub feature_count: usize,
-    pub vertex_count: u64,
-    pub property_key_count: usize,
-    pub property_value_count: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub property_keys: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FileLayerSummary {
-    pub name: String,
-    pub vertex_count: u64,
-    pub feature_count: u64,
-    pub property_key_count: usize,
-    pub property_value_count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TileSummary {
-    pub zoom: u8,
-    pub x: u32,
-    pub y: u32,
-    pub tile_bytes: u64,
-    pub layer_count: usize,
-    pub total_features: usize,
-    pub vertex_count: u64,
-    pub property_key_count: usize,
-    pub property_value_count: usize,
-    pub layers: Vec<LayerSummary>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TileCoord {
-    pub zoom: u8,
-    pub x: u32,
-    pub y: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SampleSpec {
-    Ratio(f64),
-    Count(u64),
-}
-
-#[derive(Debug, Clone)]
-pub struct InspectOptions {
-    pub sample: Option<SampleSpec>,
-    pub topn: usize,
-    pub histogram_buckets: usize,
-    pub no_progress: bool,
-    pub max_tile_bytes: u64,
-    pub zoom: Option<u8>,
-    pub bucket: Option<usize>,
-    pub tile: Option<TileCoord>,
-    pub summary: bool,
-    pub layers: Vec<String>,
-    pub recommend: bool,
-    pub include_layer_list: bool,
-    pub list_tiles: Option<TileListOptions>,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for InspectOptions {
-    fn default() -> Self {
-        Self {
-            sample: None,
-            topn: 0,
-            histogram_buckets: 0,
-            no_progress: false,
-            max_tile_bytes: 0,
-            zoom: None,
-            bucket: None,
-            tile: None,
-            summary: false,
-            layers: Vec::new(),
-            recommend: false,
-            include_layer_list: false,
-            list_tiles: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TileSort {
-    Size,
-    Zxy,
-}
-
-#[derive(Debug, Clone)]
-pub struct TileListOptions {
-    pub limit: usize,
-    pub sort: TileSort,
-}
-
-const EMPTY_TILE_MAX_BYTES: u64 = 50;
-
-fn histogram_bucket_index(
-    value: u64,
-    min_len: Option<u64>,
-    max_len: Option<u64>,
-    buckets: usize,
-) -> Option<usize> {
-    if buckets == 0 {
-        return None;
-    }
-    let min_len = min_len?;
-    let max_len = max_len?;
-    if min_len > max_len {
-        return None;
-    }
-    let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
-    let mut bucket = ((value.saturating_sub(min_len)) / bucket_size) as usize;
-    if bucket >= buckets {
-        bucket = buckets - 1;
-    }
-    Some(bucket)
-}
-
-fn finalize_stats(stats: &mut MbtilesStats) {
-    if stats.tile_count == 0 {
-        stats.avg_bytes = 0;
-    } else {
-        stats.avg_bytes = stats.total_bytes / stats.tile_count;
-    }
-}
-
-pub fn parse_sample_spec(value: &str) -> Result<SampleSpec> {
-    let trimmed = value.trim();
-    let as_f64: f64 = trimmed.parse().context("invalid sample value")?;
-    if as_f64 <= 0.0 {
-        anyhow::bail!("sample must be greater than zero");
-    }
-    if as_f64 <= 1.0 {
-        return Ok(SampleSpec::Ratio(as_f64));
-    }
-    let as_u64: u64 = trimmed.parse().context("invalid sample count")?;
-    Ok(SampleSpec::Count(as_u64))
-}
-
-pub fn parse_tile_spec(value: &str) -> Result<TileCoord> {
-    let trimmed = value.trim();
-    let mut parts = trimmed.split('/');
-    let zoom_str = parts.next().context("tile must be in z/x/y format")?;
-    let x_str = parts.next().context("tile must be in z/x/y format")?;
-    let y_str = parts.next().context("tile must be in z/x/y format")?;
-    if parts.next().is_some() {
-        anyhow::bail!("tile must be in z/x/y format");
-    }
-    let zoom: u8 = zoom_str.parse().context("invalid tile zoom")?;
-    let x: u32 = x_str.parse().context("invalid tile x")?;
-    let y: u32 = y_str.parse().context("invalid tile y")?;
-    Ok(TileCoord { zoom, x, y })
-}
-
-fn decode_tile_payload(data: &[u8]) -> Result<Vec<u8>> {
-    if data.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = GzDecoder::new(data);
-        let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .context("decode gzip tile data")?;
-        Ok(decoded)
-    } else {
-        Ok(data.to_vec())
-    }
-}
-
-pub(crate) fn encode_tile_payload(data: &[u8], gzip: bool) -> Result<Vec<u8>> {
-    if !gzip {
-        return Ok(data.to_vec());
-    }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data).context("encode gzip tile data")?;
-    let encoded = encoder.finish().context("finish gzip tile data")?;
-    Ok(encoded)
-}
-
-pub(crate) fn count_vertices(geometry: &geo_types::Geometry<f32>) -> usize {
-    match geometry {
-        geo_types::Geometry::Point(_) => 1,
-        geo_types::Geometry::MultiPoint(points) => points.len(),
-        geo_types::Geometry::LineString(line) => ring_coords(line).len(),
-        geo_types::Geometry::MultiLineString(lines) => {
-            lines.iter().map(|l| ring_coords(l).len()).sum()
-        }
-        geo_types::Geometry::Line(_) => 2,
-        geo_types::Geometry::Polygon(polygon) => {
-            let mut count = ring_coords(polygon.exterior()).len();
-            for ring in polygon.interiors() {
-                count += ring_coords(ring).len();
-            }
-            count
-        }
-        geo_types::Geometry::MultiPolygon(polygons) => polygons
-            .iter()
-            .map(|polygon| {
-                let mut count = ring_coords(polygon.exterior()).len();
-                for ring in polygon.interiors() {
-                    count += ring_coords(ring).len();
-                }
-                count
-            })
-            .sum(),
-        geo_types::Geometry::Rect(_rect) => 4,
-        geo_types::Geometry::Triangle(_) => 3,
-        geo_types::Geometry::GeometryCollection(collection) => {
-            collection.iter().map(count_vertices).sum()
-        }
-    }
-}
-
-pub(crate) fn format_property_value(value: &mvt_reader::feature::Value) -> String {
-    match value {
-        mvt_reader::feature::Value::String(text) => text.clone(),
-        mvt_reader::feature::Value::Float(val) => val.to_string(),
-        mvt_reader::feature::Value::Double(val) => val.to_string(),
-        mvt_reader::feature::Value::Int(val) => val.to_string(),
-        mvt_reader::feature::Value::UInt(val) => val.to_string(),
-        mvt_reader::feature::Value::SInt(val) => val.to_string(),
-        mvt_reader::feature::Value::Bool(val) => val.to_string(),
-        mvt_reader::feature::Value::Null => "null".to_string(),
-    }
-}
-
-fn encode_linestring(encoder: &mut GeomEncoder<f32>, line: &LineString<f32>) -> Result<()> {
-    for coord in ring_coords(line) {
-        encoder
-            .add_point(coord.x, coord.y)
-            .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-    }
-    Ok(())
-}
-
-fn ring_coords(line: &LineString<f32>) -> &[geo_types::Coord<f32>] {
-    let coords = line.0.as_slice();
-    if coords.len() > 1 && coords.first() == coords.last() {
-        &coords[..coords.len() - 1]
-    } else {
-        coords
-    }
-}
-
-fn encode_geometry(geometry: &Geometry<f32>) -> Result<GeomData> {
-    match geometry {
-        Geometry::Point(point) => {
-            let encoder = GeomEncoder::new(GeomType::Point)
-                .point(point.x(), point.y())
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::MultiPoint(MultiPoint(points)) => {
-            let mut encoder = GeomEncoder::new(GeomType::Point);
-            for point in points {
-                encoder
-                    .add_point(point.x(), point.y())
-                    .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-            }
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::LineString(line) => {
-            let mut encoder = GeomEncoder::new(GeomType::Linestring);
-            encode_linestring(&mut encoder, line)?;
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::Line(Line { start, end }) => {
-            let line = LineString::from(vec![(start.x, start.y), (end.x, end.y)]);
-            let mut encoder = GeomEncoder::new(GeomType::Linestring);
-            encode_linestring(&mut encoder, &line)?;
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::MultiLineString(MultiLineString(lines)) => {
-            let mut encoder = GeomEncoder::new(GeomType::Linestring);
-            for (idx, line) in lines.iter().enumerate() {
-                encode_linestring(&mut encoder, line)?;
-                if idx + 1 < lines.len() {
-                    encoder
-                        .complete_geom()
-                        .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-                }
-            }
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::Polygon(polygon) => {
-            let mut encoder = GeomEncoder::new(GeomType::Polygon);
-            let mut rings: Vec<&LineString<f32>> =
-                Vec::with_capacity(1 + polygon.interiors().len());
-            rings.push(polygon.exterior());
-            for ring in polygon.interiors() {
-                rings.push(ring);
-            }
-            for (idx, ring) in rings.iter().enumerate() {
-                encode_linestring(&mut encoder, ring)?;
-                if idx + 1 < rings.len() {
-                    encoder
-                        .complete_geom()
-                        .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-                }
-            }
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::MultiPolygon(MultiPolygon(polygons)) => {
-            let mut encoder = GeomEncoder::new(GeomType::Polygon);
-            for (poly_idx, polygon) in polygons.iter().enumerate() {
-                let mut rings: Vec<&LineString<f32>> =
-                    Vec::with_capacity(1 + polygon.interiors().len());
-                rings.push(polygon.exterior());
-                for ring in polygon.interiors() {
-                    rings.push(ring);
-                }
-                for (idx, ring) in rings.iter().enumerate() {
-                    encode_linestring(&mut encoder, ring)?;
-                    if idx + 1 < rings.len() || poly_idx + 1 < polygons.len() {
-                        encoder
-                            .complete_geom()
-                            .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))?;
-                    }
-                }
-            }
-            encoder
-                .encode()
-                .map_err(|err| anyhow::anyhow!("encode geometry: {err}"))
-        }
-        Geometry::GeometryCollection(_) => {
-            anyhow::bail!("geometry collections are not supported for pruning");
-        }
-        Geometry::Rect(rect) => {
-            let exterior = LineString::from(vec![
-                (rect.min().x, rect.min().y),
-                (rect.max().x, rect.min().y),
-                (rect.max().x, rect.max().y),
-                (rect.min().x, rect.max().y),
-                (rect.min().x, rect.min().y),
-            ]);
-            let polygon = Polygon::new(exterior, Vec::new());
-            encode_geometry(&Geometry::Polygon(polygon))
-        }
-        Geometry::Triangle(tri) => {
-            let exterior = LineString::from(vec![
-                (tri.0.x, tri.0.y),
-                (tri.1.x, tri.1.y),
-                (tri.2.x, tri.2.y),
-                (tri.0.x, tri.0.y),
-            ]);
-            let polygon = Polygon::new(exterior, Vec::new());
-            encode_geometry(&Geometry::Polygon(polygon))
-        }
-    }
-}
-
-pub(crate) struct PrunedTile {
-    pub bytes: Vec<u8>,
-    pub empty: bool,
-}
-
-pub(crate) fn prune_tile_layers(
-    payload: &[u8],
-    zoom: u8,
-    style: &crate::style::MapboxStyle,
-    keep_layers: &HashSet<String>,
-    apply_filters: bool,
-    keep_unknown_filters: bool,
-    stats: &mut PruneStats,
-) -> Result<PrunedTile> {
-    let reader = Reader::new(payload.to_vec())
-        .map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-    let layers = reader
-        .get_layer_metadata()
-        .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-
-    let mut extent = 4096;
-    for layer in layers.iter() {
-        if keep_layers.contains(&layer.name) && style.is_layer_visible_on_zoom(&layer.name, zoom) {
-            extent = layer.extent;
-            break;
-        }
-    }
-
-    let mut tile = Tile::new(extent);
-    let mut kept_layers = 0u32;
-    for layer in layers {
-        if !keep_layers.contains(&layer.name) {
-            stats.record_removed_layer(&layer.name, zoom);
-            stats.record_removed_features(zoom, layer.feature_count as u64);
-            continue;
-        }
-        if !style.is_layer_visible_on_zoom(&layer.name, zoom) {
-            stats.record_removed_layer(&layer.name, zoom);
-            stats.record_removed_features(zoom, layer.feature_count as u64);
-            continue;
-        }
-        let mut layer_builder = tile.create_layer(&layer.name);
-        let features = reader
-            .get_features(layer.layer_index)
-            .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-        let mut kept_features = 0u64;
-        for feature in features {
-            if apply_filters {
-                match style.should_keep_feature(
-                    &layer.name,
-                    zoom,
-                    &feature,
-                    &mut stats.unknown_filters,
-                ) {
-                    crate::style::FilterResult::True => {}
-                    crate::style::FilterResult::Unknown => {
-                        stats.record_unknown_layer(&layer.name);
-                        if !keep_unknown_filters {
-                            continue;
-                        }
-                    }
-                    crate::style::FilterResult::False => {
-                        continue;
-                    }
-                }
-            }
-            let geom_data = encode_geometry(feature.get_geometry())?;
-            let mut feature_builder = layer_builder.into_feature(geom_data);
-            if let Some(id) = feature.id {
-                feature_builder.set_id(id);
-            }
-            if let Some(props) = feature.properties {
-                for (key, value) in props {
-                    match value {
-                        mvt_reader::feature::Value::String(text) => {
-                            feature_builder.add_tag_string(&key, &text);
-                        }
-                        mvt_reader::feature::Value::Float(val) => {
-                            feature_builder.add_tag_float(&key, val);
-                        }
-                        mvt_reader::feature::Value::Double(val) => {
-                            feature_builder.add_tag_double(&key, val);
-                        }
-                        mvt_reader::feature::Value::Int(val) => {
-                            feature_builder.add_tag_int(&key, val);
-                        }
-                        mvt_reader::feature::Value::UInt(val) => {
-                            feature_builder.add_tag_uint(&key, val);
-                        }
-                        mvt_reader::feature::Value::SInt(val) => {
-                            feature_builder.add_tag_sint(&key, val);
-                        }
-                        mvt_reader::feature::Value::Bool(val) => {
-                            feature_builder.add_tag_bool(&key, val);
-                        }
-                        mvt_reader::feature::Value::Null => {}
-                    }
-                }
-            }
-            layer_builder = feature_builder.into_layer();
-            kept_features += 1;
-        }
-        let removed_features = (layer.feature_count as u64).saturating_sub(kept_features);
-        stats.record_removed_features(zoom, removed_features);
-        if kept_features == 0 {
-            stats.record_removed_layer(&layer.name, zoom);
-            continue;
-        }
-        tile.add_layer(layer_builder)
-            .map_err(|err| anyhow::anyhow!("add layer: {err}"))?;
-        kept_layers += 1;
-    }
-
-    let bytes = tile
-        .to_bytes()
-        .map_err(|err| anyhow::anyhow!("encode vector tile: {err}"))?;
-    Ok(PrunedTile {
-        bytes,
-        empty: kept_layers == 0,
-    })
-}
-
-pub(crate) fn simplify_tile_payload(
-    payload: &[u8],
-    keep_layers: &HashSet<String>,
-    tolerance: Option<f64>,
-) -> Result<(Vec<u8>, SimplifyStats)> {
-    let reader = Reader::new(payload.to_vec())
-        .map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-    let layers = reader
-        .get_layer_metadata()
-        .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-
-    let mut extent = 4096;
-    for layer in layers.iter() {
-        if keep_layers.is_empty() || keep_layers.contains(&layer.name) {
-            extent = layer.extent;
-            break;
-        }
-    }
-
-    let mut tile = Tile::new(extent);
-    let mut stats = SimplifyStats {
-        feature_count: 0,
-        vertices_before: 0,
-        vertices_after: 0,
-    };
-    for layer in layers {
-        if !keep_layers.is_empty() && !keep_layers.contains(&layer.name) {
-            continue;
-        }
-        let mut layer_builder = tile.create_layer(&layer.name);
-        let features = reader
-            .get_features(layer.layer_index)
-            .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-        for feature in features {
-            let geometry = feature.get_geometry();
-            stats.feature_count += 1;
-            stats.vertices_before += count_vertices(geometry) as u64;
-            let geometry = match tolerance {
-                Some(value) if value > 0.0 => simplify_geometry(geometry, value as f32),
-                _ => geometry.clone(),
-            };
-            stats.vertices_after += count_vertices(&geometry) as u64;
-            let geom_data = encode_geometry(&geometry)?;
-            let mut feature_builder = layer_builder.into_feature(geom_data);
-            if let Some(id) = feature.id {
-                feature_builder.set_id(id);
-            }
-            if let Some(props) = feature.properties {
-                for (key, value) in props {
-                    match value {
-                        mvt_reader::feature::Value::String(text) => {
-                            feature_builder.add_tag_string(&key, &text);
-                        }
-                        mvt_reader::feature::Value::Float(val) => {
-                            feature_builder.add_tag_float(&key, val);
-                        }
-                        mvt_reader::feature::Value::Double(val) => {
-                            feature_builder.add_tag_double(&key, val);
-                        }
-                        mvt_reader::feature::Value::Int(val) => {
-                            feature_builder.add_tag_int(&key, val);
-                        }
-                        mvt_reader::feature::Value::UInt(val) => {
-                            feature_builder.add_tag_uint(&key, val);
-                        }
-                        mvt_reader::feature::Value::SInt(val) => {
-                            feature_builder.add_tag_sint(&key, val);
-                        }
-                        mvt_reader::feature::Value::Bool(val) => {
-                            feature_builder.add_tag_bool(&key, val);
-                        }
-                        mvt_reader::feature::Value::Null => {}
-                    }
-                }
-            }
-            layer_builder = feature_builder.into_layer();
-        }
-        tile.add_layer(layer_builder)
-            .map_err(|err| anyhow::anyhow!("add layer: {err}"))?;
-    }
-
-    tile.to_bytes()
-        .map_err(|err| anyhow::anyhow!("encode vector tile: {err}"))
-        .map(|bytes| (bytes, stats))
-}
+pub use self::algo::*;
+pub use self::processing::*;
+pub use self::stats::*;
+pub use self::types::*;
 
 fn fetch_tile_data(conn: &Connection, coord: TileCoord) -> Result<Option<Vec<u8>>> {
     let query = select_tile_data_query(conn)?;
@@ -680,330 +36,6 @@ fn fetch_tile_data(conn: &Connection, coord: TileCoord) -> Result<Option<Vec<u8>
     } else {
         Ok(None)
     }
-}
-
-fn simplify_geometry(geometry: &Geometry<f32>, tolerance: f32) -> Geometry<f32> {
-    if tolerance <= 0.0 {
-        return geometry.clone();
-    }
-
-    match geometry {
-        Geometry::LineString(line) => {
-            let simplified = simplify_line(&line.0, tolerance);
-            Geometry::LineString(LineString::from(simplified))
-        }
-        Geometry::MultiLineString(lines) => {
-            let simplified = lines
-                .0
-                .iter()
-                .map(|line| LineString::from(simplify_line(&line.0, tolerance)))
-                .collect::<Vec<_>>();
-            Geometry::MultiLineString(MultiLineString(simplified))
-        }
-        Geometry::Polygon(polygon) => {
-            let exterior = simplify_ring(&polygon.exterior().0, tolerance);
-            let interiors = polygon
-                .interiors()
-                .iter()
-                .map(|ring| simplify_ring(&ring.0, tolerance))
-                .map(LineString::from)
-                .collect::<Vec<_>>();
-            Geometry::Polygon(Polygon::new(LineString::from(exterior), interiors))
-        }
-        Geometry::MultiPolygon(polygons) => {
-            let simplified = polygons
-                .0
-                .iter()
-                .map(|polygon| {
-                    let exterior = simplify_ring(&polygon.exterior().0, tolerance);
-                    let interiors = polygon
-                        .interiors()
-                        .iter()
-                        .map(|ring| simplify_ring(&ring.0, tolerance))
-                        .map(LineString::from)
-                        .collect::<Vec<_>>();
-                    Polygon::new(LineString::from(exterior), interiors)
-                })
-                .collect::<Vec<_>>();
-            Geometry::MultiPolygon(MultiPolygon(simplified))
-        }
-        _ => geometry.clone(),
-    }
-}
-
-fn simplify_ring(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
-    if points.len() <= 4 {
-        return points.to_vec();
-    }
-
-    let closed = points.first() == points.last();
-    let core = if closed {
-        points[..points.len() - 1].to_vec()
-    } else {
-        points.to_vec()
-    };
-    let simplified = simplify_line(&core, tolerance);
-    if simplified.len() < 3 {
-        return points.to_vec();
-    }
-    let mut out = simplified;
-    if closed {
-        out.push(out[0]);
-    }
-    out
-}
-
-fn simplify_line(points: &[Coord<f32>], tolerance: f32) -> Vec<Coord<f32>> {
-    if points.len() <= 2 {
-        return points.to_vec();
-    }
-    let sq_tolerance = tolerance * tolerance;
-    let mut reduced = simplify_radial_dist(points, sq_tolerance);
-    if reduced.len() <= 2 {
-        return reduced;
-    }
-    reduced = simplify_douglas_peucker(&reduced, sq_tolerance);
-    reduced
-}
-
-fn simplify_radial_dist(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coord<f32>> {
-    let mut prev = points[0];
-    let mut out = vec![prev];
-    for point in points.iter().skip(1) {
-        if get_sq_dist(*point, prev) > sq_tolerance {
-            out.push(*point);
-            prev = *point;
-        }
-    }
-    if prev != *points.last().unwrap() {
-        out.push(*points.last().unwrap());
-    }
-    out
-}
-
-// Ramer–Douglas–Peucker algorithm
-fn simplify_douglas_peucker(points: &[Coord<f32>], sq_tolerance: f32) -> Vec<Coord<f32>> {
-    let last = points.len() - 1;
-    let mut simplified = vec![points[0]];
-    simplify_dp_step(points, 0, last, sq_tolerance, &mut simplified);
-    simplified.push(points[last]);
-    simplified
-}
-
-fn simplify_dp_step(
-    points: &[Coord<f32>],
-    first: usize,
-    last: usize,
-    sq_tolerance: f32,
-    simplified: &mut Vec<Coord<f32>>,
-) {
-    let mut max_sq_dist = sq_tolerance;
-    let mut index = None;
-
-    for i in (first + 1)..last {
-        let sq_dist = get_sq_seg_dist(points[i], points[first], points[last]);
-        if sq_dist > max_sq_dist {
-            index = Some(i);
-            max_sq_dist = sq_dist;
-        }
-    }
-
-    if let Some(idx) = index {
-        if idx - first > 1 {
-            simplify_dp_step(points, first, idx, sq_tolerance, simplified);
-        }
-        simplified.push(points[idx]);
-        if last - idx > 1 {
-            simplify_dp_step(points, idx, last, sq_tolerance, simplified);
-        }
-    }
-}
-
-fn get_sq_dist(p1: Coord<f32>, p2: Coord<f32>) -> f32 {
-    let dx = p1.x - p2.x;
-    let dy = p1.y - p2.y;
-    dx * dx + dy * dy
-}
-
-fn get_sq_seg_dist(p: Coord<f32>, p1: Coord<f32>, p2: Coord<f32>) -> f32 {
-    let mut x = p1.x;
-    let mut y = p1.y;
-    let dx = p2.x - x;
-    let dy = p2.y - y;
-
-    if dx != 0.0 || dy != 0.0 {
-        let t = ((p.x - x) * dx + (p.y - y) * dy) / (dx * dx + dy * dy);
-        if t > 1.0 {
-            x = p2.x;
-            y = p2.y;
-        } else if t > 0.0 {
-            x += dx * t;
-            y += dy * t;
-        }
-    }
-
-    let dx = p.x - x;
-    let dy = p.y - y;
-    dx * dx + dy * dy
-}
-
-struct LayerAccum {
-    feature_count: u64,
-    vertex_count: u64,
-    property_keys: HashSet<String>,
-    property_values: HashSet<String>,
-}
-
-impl LayerAccum {
-    fn new() -> Self {
-        Self {
-            feature_count: 0,
-            vertex_count: 0,
-            property_keys: HashSet::new(),
-            property_values: HashSet::new(),
-        }
-    }
-}
-
-fn build_file_layer_list(
-    conn: &Connection,
-    sample: Option<&SampleSpec>,
-    total_tiles: u64,
-    zoom: Option<u8>,
-    no_progress: bool,
-) -> Result<Vec<FileLayerSummary>> {
-    let data_expr = tiles_data_expr(conn)?;
-    let source = tiles_source_clause(conn)?;
-    let zoom_col = if source == "tiles" {
-        "zoom_level"
-    } else {
-        "map.zoom_level"
-    };
-    let query = format!("SELECT {zoom_col}, {data_expr} FROM {source}");
-    let mut stmt = conn.prepare(&query).context("prepare layer list scan")?;
-    let mut rows = stmt.query([]).context("query layer list scan")?;
-
-    let mut index: u64 = 0;
-    let mut tiles: Vec<Vec<u8>> = Vec::new();
-    let read_progress = if no_progress {
-        ProgressBar::hidden()
-    } else if total_tiles > 0 {
-        let bar = make_progress_bar(total_tiles);
-        bar.set_message("reading layers");
-        bar
-    } else {
-        let spinner = ProgressBar::new_spinner();
-        spinner.set_draw_target(ProgressDrawTarget::stderr_with_hz(20));
-        spinner.set_style(
-            ProgressStyle::with_template("[{elapsed_precise}] {spinner:.cyan} {msg}")
-                .unwrap()
-                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
-        );
-        spinner.set_message("reading layers");
-        spinner.enable_steady_tick(Duration::from_millis(80));
-        spinner
-    };
-
-    while let Some(row) = rows.next().context("read layer list row")? {
-        let row_zoom: u8 = row.get(0)?;
-        if let Some(target) = zoom
-            && row_zoom != target
-        {
-            continue;
-        }
-        index += 1;
-        if !include_sample(index, total_tiles, sample) {
-            continue;
-        }
-        let data: Vec<u8> = row.get(1)?;
-        tiles.push(data);
-
-        if let Some(SampleSpec::Count(limit)) = sample
-            && index >= *limit
-        {
-            break;
-        }
-
-        if index == 1 || index.is_multiple_of(100) {
-            read_progress.set_position(index);
-        }
-    }
-
-    read_progress.set_position(index);
-    read_progress.finish();
-
-    let processing = if no_progress {
-        ProgressBar::hidden()
-    } else {
-        let bar = make_progress_bar(tiles.len() as u64);
-        bar.set_message("processing layers");
-        bar
-    };
-
-    let map = tiles
-        .into_par_iter()
-        .map(|data| {
-            let result = (|| -> Result<BTreeMap<String, LayerAccum>> {
-                let payload = decode_tile_payload(&data)?;
-                let reader = Reader::new(payload)
-                    .map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-                let layers = reader
-                    .get_layer_metadata()
-                    .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-                let mut local = BTreeMap::new();
-                for layer in layers {
-                    let entry = local
-                        .entry(layer.name.clone())
-                        .or_insert_with(LayerAccum::new);
-                    entry.feature_count += layer.feature_count as u64;
-                    let features = reader
-                        .get_features(layer.layer_index)
-                        .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-                    for feature in features {
-                        entry.vertex_count += count_vertices(&feature.geometry) as u64;
-                        if let Some(props) = feature.properties {
-                            for (key, value) in props {
-                                entry.property_keys.insert(key);
-                                entry.property_values.insert(format_property_value(&value));
-                            }
-                        }
-                    }
-                }
-                Ok(local)
-            })();
-            processing.inc(1);
-            result
-        })
-        .reduce(
-            || Ok(BTreeMap::new()),
-            |left, right| -> Result<BTreeMap<String, LayerAccum>> {
-                let mut left = left?;
-                let right = right?;
-                for (name, accum) in right {
-                    let entry = left.entry(name).or_insert_with(LayerAccum::new);
-                    entry.feature_count += accum.feature_count;
-                    entry.vertex_count += accum.vertex_count;
-                    entry.property_keys.extend(accum.property_keys);
-                    entry.property_values.extend(accum.property_values);
-                }
-                Ok(left)
-            },
-        )?;
-
-    processing.finish();
-
-    let mut result = map
-        .into_iter()
-        .map(|(name, accum)| FileLayerSummary {
-            name,
-            vertex_count: accum.vertex_count,
-            feature_count: accum.feature_count,
-            property_key_count: accum.property_keys.len(),
-            property_value_count: accum.property_values.len(),
-        })
-        .collect::<Vec<_>>();
-    result.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(result)
 }
 
 fn build_tile_summary(
@@ -1085,118 +117,6 @@ fn build_tile_summary(
         property_value_count: tile_values.len(),
         layers: summaries,
     })
-}
-
-fn include_sample(index: u64, total: u64, spec: Option<&SampleSpec>) -> bool {
-    match spec {
-        None => true,
-        Some(SampleSpec::Count(count)) => index <= *count,
-        Some(SampleSpec::Ratio(ratio)) => {
-            if *ratio >= 1.0 {
-                return true;
-            }
-            if *ratio <= 0.0 {
-                return false;
-            }
-            let threshold = (ratio * u64::MAX as f64) as u64;
-            let hash = splitmix64(index ^ total);
-            hash <= threshold
-        }
-    }
-}
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    z ^ (z >> 31)
-}
-
-fn build_histogram_from_sizes(
-    tile_sizes: &[u64],
-    total_tiles_used: u64,
-    total_bytes_used: u64,
-    buckets: usize,
-    min_len: u64,
-    max_len: u64,
-    max_tile_bytes: u64,
-) -> Vec<HistogramBucket> {
-    if buckets == 0 || min_len > max_len {
-        return Vec::new();
-    }
-
-    let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
-    let mut counts = vec![0u64; buckets];
-    let mut bytes = vec![0u64; buckets];
-
-    for &length in tile_sizes {
-        let mut bucket = ((length.saturating_sub(min_len)) / bucket_size) as usize;
-        if bucket >= buckets {
-            bucket = buckets - 1;
-        }
-        counts[bucket] += 1;
-        bytes[bucket] += length;
-    }
-
-    let mut result = Vec::with_capacity(buckets);
-    let mut accum_count = 0u64;
-    let mut accum_bytes = 0u64;
-    let limit_threshold = (max_tile_bytes as f64) * 0.9;
-
-    for i in 0..buckets {
-        let b_min = min_len + bucket_size * i as u64;
-        let b_max = if i + 1 == buckets {
-            max_len
-        } else {
-            (min_len + bucket_size * (i as u64 + 1)).saturating_sub(1)
-        };
-        accum_count += counts[i];
-        accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
-        let pct_tiles = if total_tiles_used == 0 {
-            0.0
-        } else {
-            counts[i] as f64 / total_tiles_used as f64
-        };
-        let pct_level_bytes = if total_bytes_used == 0 {
-            0.0
-        } else {
-            bytes[i] as f64 / total_bytes_used as f64
-        };
-        let accum_pct_tiles = if total_tiles_used == 0 {
-            0.0
-        } else {
-            accum_count as f64 / total_tiles_used as f64
-        };
-        let accum_pct_level_bytes = if total_bytes_used == 0 {
-            0.0
-        } else {
-            accum_bytes as f64 / total_bytes_used as f64
-        };
-        let avg_over_limit = max_tile_bytes > 0 && (running_avg as f64) > max_tile_bytes as f64;
-        let avg_near_limit =
-            max_tile_bytes > 0 && !avg_over_limit && (running_avg as f64) >= limit_threshold;
-        result.push(HistogramBucket {
-            min_bytes: b_min,
-            max_bytes: b_max,
-            count: counts[i],
-            total_bytes: bytes[i],
-            running_avg_bytes: running_avg,
-            pct_tiles,
-            pct_level_bytes,
-            accum_pct_tiles,
-            accum_pct_level_bytes,
-            avg_near_limit,
-            avg_over_limit,
-        });
-    }
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1347,11 +267,7 @@ fn build_histogram(
         };
         accum_count += counts[i];
         accum_bytes += bytes[i];
-        let running_avg = if accum_count == 0 {
-            0
-        } else {
-            accum_bytes / accum_count
-        };
+        let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
         let pct_tiles = if total_tiles_used == 0 {
             0.0
         } else {
@@ -1606,11 +522,7 @@ fn build_zoom_histograms(
             };
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
-            let running_avg = if accum_count == 0 {
-                0
-            } else {
-                accum_bytes / accum_count
-            };
+            let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
             let pct_tiles = if accum.used_tiles == 0 {
                 0.0
             } else {
@@ -1745,8 +657,14 @@ pub fn inspect_mbtiles(path: &Path) -> Result<MbtilesReport> {
     inspect_mbtiles_with_options(path, InspectOptions::default())
 }
 
-#[allow(clippy::unnecessary_unwrap)]
 pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Result<MbtilesReport> {
+    inspect_mbtiles_with_counts(path, options, CountOptions::default())
+}
+pub fn inspect_mbtiles_with_counts(
+    path: &Path,
+    options: InspectOptions,
+    counts: CountOptions,
+) -> Result<MbtilesReport> {
     ensure_mbtiles_path(path)?;
     let conn = open_readonly_mbtiles(path)?;
     apply_read_pragmas(&conn)?;
@@ -1854,8 +772,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         Vec::with_capacity(0)
     };
 
-    // Collect layer information from sampled tiles
-    let collect_layers = options.sample.is_some() && options.include_layer_list;
+    // Decode during the scan instead of buffering the full archive.
+    let collect_layers = options.include_layer_list || counts.enabled();
     let mut layer_accums: BTreeMap<String, LayerAccum> = BTreeMap::new();
 
     let zoom_counts_for_scan = if let Some(counts) = zoom_counts.as_ref() {
@@ -1890,7 +808,6 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         used: u64,
     }
 
-    // When sampling and need layer list, fetch tile_data too for layer extraction
     let need_tile_data = collect_layers;
     let query = select_tiles_query_by_zoom(&conn, need_tile_data)?;
     let query_with_column_range =
@@ -1999,28 +916,12 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                     tile_sizes.push(length);
                 }
 
-                if collect_layers
-                    && tile_data.is_some()
-                    && let Ok(payload) = decode_tile_payload(tile_data.as_ref().unwrap())
-                    && let Ok(reader) = Reader::new(payload)
-                    && let Ok(layers) = reader.get_layer_metadata()
-                {
-                    for layer in layers {
-                        let entry = layer_accums
-                            .entry(layer.name.clone())
-                            .or_insert_with(LayerAccum::new);
-                        entry.feature_count += layer.feature_count as u64;
-                        if let Ok(features) = reader.get_features(layer.layer_index) {
-                            for feature in features {
-                                entry.vertex_count += count_vertices(&feature.geometry) as u64;
-                                if let Some(props) = feature.properties {
-                                    for (key, value) in props {
-                                        entry.property_keys.insert(key.clone());
-                                        entry.property_values.insert(format_property_value(&value));
-                                    }
-                                }
-                            }
-                        }
+                if collect_layers && let Some(data) = tile_data {
+                    let result = decode_tile_payload(&data)
+                        .and_then(|payload| accumulate_mvt(&mut layer_accums, payload, 1, counts));
+                    // Legacy sampling tolerates undecodable tiles.
+                    if options.sample.is_none() || counts.enabled() {
+                        result?;
                     }
                 }
 
@@ -2101,14 +1002,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         }
         if collect_layers {
             for (name, layer_accum) in accum.layer_accums {
-                let target = entry
-                    .layer_accums
-                    .entry(name)
-                    .or_insert_with(LayerAccum::new);
-                target.feature_count += layer_accum.feature_count;
-                target.vertex_count += layer_accum.vertex_count;
-                target.property_keys.extend(layer_accum.property_keys);
-                target.property_values.extend(layer_accum.property_values);
+                let target = entry.layer_accums.entry(name).or_default();
+                target.merge(layer_accum);
             }
         }
         if topn > 0 {
@@ -2140,11 +1035,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         }
         if collect_layers {
             for (name, layer_accum) in accum.layer_accums {
-                let entry = layer_accums.entry(name).or_insert_with(LayerAccum::new);
-                entry.feature_count += layer_accum.feature_count;
-                entry.vertex_count += layer_accum.vertex_count;
-                entry.property_keys.extend(layer_accum.property_keys);
-                entry.property_values.extend(layer_accum.property_values);
+                let entry = layer_accums.entry(name).or_default();
+                entry.merge(layer_accum);
             }
         }
         if topn > 0 {
@@ -2244,9 +1136,9 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                         });
                         if tiles.len() > list_options.limit {
                             if list_options.sort == TileSort::Size {
-                                tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                                tiles.sort_by_key(|tile| Reverse(tile.bytes));
                             } else {
-                                tiles.sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                                tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
                             }
                             tiles.truncate(list_options.limit);
                         }
@@ -2266,40 +1158,18 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         bucket_tiles = bucket_results.into_iter().flatten().collect();
         if bucket_tiles.len() > list_options.limit {
             if list_options.sort == TileSort::Size {
-                bucket_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
             } else {
-                bucket_tiles.sort_by(|a, b| (a.zoom, a.x, a.y).cmp(&(b.zoom, b.x, b.y)));
+                bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
             }
             bucket_tiles.truncate(list_options.limit);
         }
     }
 
-    // Build layer list from collected samples or full scan
-    let mut file_layers = if collect_layers && !layer_accums.is_empty() {
-        // Build from sampled tiles
-        let mut result = layer_accums
-            .into_iter()
-            .map(|(name, accum)| FileLayerSummary {
-                name,
-                vertex_count: accum.vertex_count,
-                feature_count: accum.feature_count,
-                property_key_count: accum.property_keys.len(),
-                property_value_count: accum.property_values.len(),
-            })
-            .collect::<Vec<_>>();
-        result.sort_by(|a, b| a.name.cmp(&b.name));
-        result
-    } else if options.include_layer_list && options.sample.is_none() {
-        build_file_layer_list(
-            &conn,
-            options.sample.as_ref(),
-            total_tiles,
-            options.zoom,
-            options.no_progress,
-        )?
-    } else {
-        Vec::new()
-    };
+    let mut file_layers = layer_accums
+        .into_iter()
+        .map(|(name, accum)| accum.summary(name, counts))
+        .collect::<Vec<_>>();
     if !options.layers.is_empty() {
         let filter: HashSet<&str> = options.layers.iter().map(|s| s.as_str()).collect();
         file_layers.retain(|layer| filter.contains(layer.name.as_str()));
@@ -2319,7 +1189,7 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         .into_iter()
         .map(|Reverse((bytes, zoom, x, y))| TopTile { zoom, x, y, bytes })
         .collect::<Vec<_>>();
-    top_tiles.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    top_tiles.sort_by_key(|tile| Reverse(tile.bytes));
 
     let empty_ratio = if used == 0 {
         0.0
@@ -2331,7 +1201,9 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         zoom_counts = Some(fetch_zoom_counts(&conn)?);
     }
 
-    let histogram = if options.histogram_buckets > 0 && min_len.is_some() {
+    let histogram = if options.histogram_buckets > 0
+        && let (Some(min), Some(max)) = (min_len, max_len)
+    {
         let (level_tiles_used, level_bytes_used) = if let Some(target) = options.zoom {
             by_zoom
                 .iter()
@@ -2349,8 +1221,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                 level_tiles_used,
                 level_bytes_used,
                 options.histogram_buckets,
-                min_len.unwrap(),
-                max_len.unwrap(),
+                min,
+                max,
                 options.max_tile_bytes,
             )
         } else {
@@ -2362,8 +1234,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                 level_tiles_used,
                 level_bytes_used,
                 options.histogram_buckets,
-                min_len.unwrap(),
-                max_len.unwrap(),
+                min,
+                max,
                 options.zoom,
                 options.max_tile_bytes,
                 options.no_progress,
@@ -2798,64 +1670,6 @@ pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Serialize)]
-pub struct PruneStats {
-    pub removed_features_by_zoom: BTreeMap<u8, u64>,
-    pub removed_layers_by_zoom: BTreeMap<String, BTreeSet<u8>>,
-    pub unknown_filters: usize,
-    pub unknown_filters_by_layer: BTreeMap<String, u64>,
-}
-
-impl PruneStats {
-    fn record_removed_features(&mut self, zoom: u8, count: u64) {
-        if count == 0 {
-            return;
-        }
-        *self.removed_features_by_zoom.entry(zoom).or_insert(0) += count;
-    }
-
-    fn record_removed_layer(&mut self, layer: &str, zoom: u8) {
-        self.removed_layers_by_zoom
-            .entry(layer.to_string())
-            .or_default()
-            .insert(zoom);
-    }
-
-    fn record_unknown_layer(&mut self, layer: &str) {
-        *self
-            .unknown_filters_by_layer
-            .entry(layer.to_string())
-            .or_insert(0) += 1;
-    }
-
-    fn merge(&mut self, other: PruneStats) {
-        for (zoom, count) in other.removed_features_by_zoom.into_iter() {
-            *self.removed_features_by_zoom.entry(zoom).or_insert(0) += count;
-        }
-        for (layer, zooms) in other.removed_layers_by_zoom.into_iter() {
-            self.removed_layers_by_zoom
-                .entry(layer)
-                .or_default()
-                .extend(zooms);
-        }
-        self.unknown_filters += other.unknown_filters;
-        for (layer, count) in other.unknown_filters_by_layer.into_iter() {
-            *self.unknown_filters_by_layer.entry(layer).or_insert(0) += count;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PruneOptions {
-    pub threads: usize,
-    pub io_batch: u32,
-    pub readers: usize,
-    pub read_cache_mb: Option<u64>,
-    pub write_cache_mb: Option<u64>,
-    pub drop_empty_tiles: bool,
-    pub keep_unknown_filters: bool,
-}
-
 pub fn prune_mbtiles_layer_only(
     input: &Path,
     output: &Path,
@@ -3221,7 +2035,7 @@ fn zoom_partitions(conn: &Connection, readers: usize) -> Result<Vec<Vec<u8>>> {
     if counts.is_empty() {
         return Ok(Vec::new());
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by_key(|item| Reverse(item.1));
     let reader_count = readers.max(1);
     let mut groups: Vec<(u64, Vec<u8>)> = (0..reader_count).map(|_| (0u64, Vec::new())).collect();
     for (zoom, count) in counts {

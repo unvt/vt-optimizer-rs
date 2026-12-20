@@ -8,21 +8,27 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Added
+- Inspect, optimize and simplify MapLibre Tiles (MLT) in PMTiles v3. Optimization and simplification preserve MLT output.
+- Compare two PMTiles archives with `vt-optimizer compare a.pmtiles b.pmtiles`. Report XYZ coverage, stored tile sizes and optional layer statistics across MVT and MLT.
+- Use `--in-tile-only`, `--parts` and `--length` in `inspect` and `compare` to exclude buffer-only parts, count individual geometry parts and measure line lengths in 256-pixel tile units.
+- Inspect individual MVT or MLT tiles in PMTiles with `--tile z/x/y --summary`.
+
+### Changed
+- Building from source requires Rust 1.98 or newer.
+
+### Fixed
+- Keep the original polygon ring when simplification would collapse it or reverse its winding.
+
+## [0.5.0] - 2026-01-20
+
 ### Added
 - Add before/after metrics to optimize reports (tile size, file size, features, vertices).
 
 ### Changed
 - Add colored headings/labels and before/after deltas to optimize text summary.
-
-### Fixed
-- TBD_UNVT_CHANGELOG_FIXED
-
-### Security
-- TBD_UNVT_CHANGELOG_SECURITY
-
-## [0.5.0] - 2026-01-20
-
-### Changed
 - Inspect defaults: layer statistics are now opt-in via `--include-layer-list` to avoid expensive scans by default.
 
 ### Performance

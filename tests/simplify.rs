@@ -214,3 +214,28 @@ fn simplify_pmtiles_tile_outputs_single_tile() {
         inspect_pmtiles_with_options(&output, &InspectOptions::default()).expect("inspect");
     assert_eq!(report.overall.tile_count, 1);
 }
+
+#[test]
+fn simplify_integer_geometry_keeps_closed_lines_and_polygon_holes() {
+    use geo_types::{Geometry, LineString, Polygon};
+    use vt_optimizer::mbtiles::simplify_geometry;
+    let ring = LineString::from(vec![(0, 0), (5, 0), (10, 0), (10, 10), (0, 10), (0, 0)]);
+    let hole = LineString::from(vec![(2, 2), (2, 4), (4, 4), (4, 2), (2, 2)]);
+    let polygon = Geometry::Polygon(Polygon::new(ring.clone(), vec![hole.clone()]));
+    let Geometry::Polygon(result) = simplify_geometry(&polygon, 0.5) else {
+        panic!()
+    };
+    assert_eq!(result.exterior().0.len(), 5);
+    assert_eq!(result.interiors(), [hole]);
+    let line = Geometry::LineString(ring);
+    assert_eq!(simplify_geometry(&line, 100.0), line);
+}
+
+#[test]
+fn simplify_does_not_flatten_a_polygon_to_a_line() {
+    use geo_types::{Geometry, LineString, Polygon};
+    use vt_optimizer::mbtiles::simplify_geometry;
+    let exterior = LineString::from(vec![(0, 0), (10, 1), (20, 0), (10, 0), (0, 0)]);
+    let polygon = Geometry::Polygon(Polygon::new(exterior, vec![]));
+    assert_eq!(simplify_geometry(&polygon, 2.), polygon);
+}

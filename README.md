@@ -113,6 +113,36 @@ and vertex counts by layer, including coordinates unique to one side.
 geometry or attribute equality. Differences are reported with exit status 0.
 Read and decode errors return a nonzero status.
 
+### Compare layer content across tile generators
+
+Two generators can encode the same roads as different numbers of features.
+They can also copy points into neighbouring tile buffers. Use the same zoom
+and extract when comparing generators.
+
+```bash
+vt-optimizer inspect kanto.pmtiles --zoom 14 --in-tile-only --parts
+vt-optimizer compare a.pmtiles b.pmtiles --zoom 12 --in-tile-only --parts --length
+```
+
+Each flag enables `--include-layer-list` for `inspect` and `compare`.
+Without these flags the original counts include buffers.
+
+| Option | Effect on layer statistics |
+| --- | --- |
+| `--in-tile-only` | Count a point if both coordinates are in `[0, extent)`. A line or polygon part must have a bounding box overlapping the tile interior on both axes. Polygon bounds use the exterior ring. |
+| `--parts` | Add the number of individual points, lines and polygons. A polygon with holes counts once. |
+| `--length` | Add line length in pixels on a 256-pixel tile, using each layer's extent. Polygon perimeters are excluded. |
+
+A feature contributes once if any part qualifies. Only qualifying parts
+contribute vertices. With `--in-tile-only`, a line segment contributes its
+full length if its midpoint is in the tile. This estimates length without
+clipping. Fractional pixels are retained through aggregation.
+
+JSON adds `part_count` and `line_length_px` to `inspect` rows in `file_layers`
+when requested. In `compare`, look for `parts_a`, `parts_b`,
+`line_length_px_a` and `line_length_px_b` under `layers`. The options affect
+layer statistics only. Tile coverage and stored byte counts stay unchanged.
+
 ### Optimize
 
 For MLT input, `optimize` writes MLT back to PMTiles v3. The default

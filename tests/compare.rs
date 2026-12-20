@@ -128,3 +128,138 @@ fn compare_zoom_31_and_missing_side() {
     assert_eq!(d["total"]["tiles_a"], 1);
     assert_eq!(d["total"]["tiles_b"], 0);
 }
+
+fn layer_report(file: &Path, flags: &[&str]) -> Value {
+    let r = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("inspect")
+        .arg(file)
+        .args([
+            "--include-layer-list",
+            "--no-progress",
+            "--report-format",
+            "json",
+        ])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    serde_json::from_slice::<Value>(&r.stdout).unwrap()["file_layers"][0].clone()
+}
+
+#[test]
+fn layer_counts_normalize_mlt_parts_and_line_lengths_across_extents() {
+    use geo_types::{Geometry, LineString, MultiLineString};
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    for (file, scale) in [(&a, 1), (&b, 2)] {
+        let mut l = TileLayer::builder("roads", 256 * scale as u32).unwrap();
+        let lines = vec![
+            LineString::from(vec![(-20 * scale, 10), (-10 * scale, 10), (10 * scale, 10)]),
+            LineString::from(vec![(0, 20), (30 * scale, 20)]),
+            LineString::from(vec![(0, 10), (0, 20)]),
+            LineString::from(vec![(-10, 30), (-1, 30)]),
+        ];
+        if scale == 1 {
+            l.feature(Geometry::MultiLineString(MultiLineString(lines)))
+                .finish()
+                .unwrap();
+        } else {
+            for line in lines {
+                l.feature(Geometry::LineString(line)).finish().unwrap();
+            }
+        }
+        let data = l
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        archive(file, 1, 2, &data, scale == 1);
+    }
+    let default = layer_report(&a, &[]);
+    assert_eq!(default["feature_count"], 2);
+    assert_eq!(default["vertex_count"], 18);
+    assert!(default.get("part_count").is_none() && default.get("line_length_px").is_none());
+    let flags = ["--in-tile-only", "--parts", "--length"];
+    let row = layer_report(&a, &flags);
+    assert_eq!(row["part_count"], 4);
+    assert_eq!(row["feature_count"], 2);
+    assert_eq!(row["vertex_count"], 10);
+    assert_eq!(row["line_length_px"], 100.0);
+    let report = compare(&a, &b, &flags);
+    let l = &report["layers"]["roads"];
+    assert_eq!(l["features_a"], 2);
+    assert_eq!(l["features_b"], 4);
+    assert_eq!(l["parts_a"], 4);
+    assert_eq!(l["parts_b"], 4);
+    assert_eq!(l["line_length_px_a"], 100.0);
+    assert_eq!(l["line_length_px_b"], 100.0);
+    let all = layer_report(&a, &["--parts", "--length"]);
+    assert_eq!(all["part_count"], 8);
+    assert_eq!(all["line_length_px"], 158.0);
+}
+
+#[test]
+fn layer_counts_mvt_points_are_half_open_and_skip_buffer_attributes() {
+    use mvt::{GeomEncoder, GeomType, Tile};
+    let dir = tempfile::tempdir().unwrap();
+    let mb = dir.path().join("points.mbtiles");
+    let pm = dir.path().join("points.pmtiles");
+    let mut tile = Tile::new(256);
+    let mut layer = tile.create_layer("poi");
+    for (i, (x, y)) in [
+        (0., 0.),
+        (255., 255.),
+        (256., 1.),
+        (1., 256.),
+        (-1., 10.),
+        (5., -1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let geom = GeomEncoder::new(GeomType::Point)
+            .point(x, y)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let mut f = layer.into_feature(geom);
+        f.add_tag_string("name", &i.to_string());
+        layer = f.into_layer();
+    }
+    tile.add_layer(layer).unwrap();
+    let db = rusqlite::Connection::open(&mb).unwrap();
+    db.execute_batch("CREATE TABLE metadata(name TEXT,value TEXT); CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);").unwrap();
+    db.execute(
+        "INSERT INTO tiles VALUES(0,0,0,?1)",
+        [tile.to_bytes().unwrap()],
+    )
+    .unwrap();
+    vt_optimizer::pmtiles::mbtiles_to_pmtiles(&mb, &pm).unwrap();
+    for path in [&mb, &pm] {
+        assert_eq!(layer_report(path, &[])["feature_count"], 6);
+        let l = layer_report(path, &["--in-tile-only", "--parts", "--length"]);
+        assert_eq!(l["feature_count"], 2);
+        assert_eq!(l["part_count"], 2);
+        assert_eq!(l["property_value_count"], 2);
+        assert_eq!(l["line_length_px"], 0.0);
+    }
+}
+
+#[test]
+fn mvt_keeps_declared_feature_count_without_spatial_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mb = dir.path().join("untyped.mbtiles");
+    let db = rusqlite::Connection::open(&mb).unwrap();
+    db.execute_batch("CREATE TABLE metadata(name TEXT,value TEXT); CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);").unwrap();
+    // One protobuf feature without an optional geometry type. The MVT reader skips it.
+    let data = vec![0x1a_u8, 9, 0x0a, 3, b'p', b'o', b'i', 0x12, 0, 0x78, 2];
+    db.execute("INSERT INTO tiles VALUES(0,0,0,?1)", [data])
+        .unwrap();
+    assert_eq!(layer_report(&mb, &[])["feature_count"], 1);
+    assert_eq!(layer_report(&mb, &["--parts"])["part_count"], 0);
+    assert_eq!(layer_report(&mb, &["--in-tile-only"])["feature_count"], 0);
+}

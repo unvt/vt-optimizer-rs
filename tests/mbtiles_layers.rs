@@ -85,6 +85,8 @@ fn inspect_collects_file_layer_list() {
         layers,
         vec![
             FileLayerSummary {
+                part_count: None,
+                line_length_px: None,
                 name: "buildings".to_string(),
                 vertex_count: 1,
                 feature_count: 1,
@@ -92,6 +94,8 @@ fn inspect_collects_file_layer_list() {
                 property_value_count: 1,
             },
             FileLayerSummary {
+                part_count: None,
+                line_length_px: None,
                 name: "roads".to_string(),
                 vertex_count: 1,
                 feature_count: 1,
@@ -128,6 +132,8 @@ fn inspect_filters_file_layer_list() {
     assert_eq!(
         report.file_layers,
         vec![FileLayerSummary {
+            part_count: None,
+            line_length_px: None,
             name: "roads".to_string(),
             vertex_count: 1,
             feature_count: 1,

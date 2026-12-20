@@ -55,6 +55,14 @@ impl Counts {
 }
 #[derive(Default, Serialize)]
 struct Layer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts_a: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts_b: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_length_px_a: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_length_px_b: Option<f64>,
     features_a: u64,
     features_b: u64,
     vertices_a: u64,
@@ -104,9 +112,10 @@ struct Cursor {
     header: Header,
     stack: Vec<IntoIter<Entry>>,
     previous_end: u64,
+    counts: crate::counting::CountOptions,
 }
 impl Cursor {
-    fn open(path: &Path) -> Result<(Self, Archive)> {
+    fn open(path: &Path, counts: crate::counting::CountOptions) -> Result<(Self, Archive)> {
         let file = File::open(path)?;
         let h = read_header(&file)?;
         let root = read_directory_section(&file, &h, h.root_offset, h.root_length)?;
@@ -135,6 +144,7 @@ impl Cursor {
                 header: h,
                 stack: vec![root.into_iter()],
                 previous_end: 0,
+                counts,
             },
             info,
         ))
@@ -212,9 +222,19 @@ impl Cursor {
         self.file.read_exact(&mut data)?;
         let payload = decode_tile_payload_pmtiles(&data, h.tile_compression)?;
         let mut tile = BTreeMap::new();
-        accumulate_layers(&mut tile, h.tile_type, payload, n)?;
+        accumulate_layers(&mut tile, h.tile_type, payload, n, self.counts)?;
         for (name, stats) in tile {
             let l = map.entry(name).or_default();
+            if self.counts.parts {
+                let a = l.parts_a.get_or_insert(0);
+                let b = l.parts_b.get_or_insert(0);
+                *(if is_a { a } else { b }) += stats.part_count;
+            }
+            if self.counts.length {
+                let a = l.line_length_px_a.get_or_insert(0.);
+                let b = l.line_length_px_b.get_or_insert(0.);
+                *(if is_a { a } else { b }) += stats.line_length_px;
+            }
             if is_a {
                 l.features_a += stats.feature_count;
                 l.vertices_a += stats.vertex_count;
@@ -235,9 +255,9 @@ fn xyz(id: u64) -> String {
 fn compare(args: &CompareArgs) -> Result<Report> {
     let selection = selection(args)?;
     let (mut left, a) =
-        Cursor::open(&args.a).with_context(|| format!("open {}", args.a.display()))?;
+        Cursor::open(&args.a, args.counts).with_context(|| format!("open {}", args.a.display()))?;
     let (mut right, b) =
-        Cursor::open(&args.b).with_context(|| format!("open {}", args.b.display()))?;
+        Cursor::open(&args.b, args.counts).with_context(|| format!("open {}", args.b.display()))?;
     let mut report = Report {
         a,
         b,
@@ -246,7 +266,8 @@ fn compare(args: &CompareArgs) -> Result<Report> {
         only_a_examples: vec![],
         only_b_examples: vec![],
         largest_changes: vec![],
-        layers: (args.include_layer_list || args.tile.is_some()).then(BTreeMap::new),
+        layers: (args.include_layer_list || args.tile.is_some() || args.counts.enabled())
+            .then(BTreeMap::new),
     };
     // Keep the smallest absolute change at the heap root. Prefer lower IDs on ties.
     let mut largest = BinaryHeap::new();
@@ -393,12 +414,25 @@ pub fn run(args: CompareArgs) -> Result<()> {
         }
     }
     if let Some(layers) = r.layers {
-        println!(
+        if args.counts.in_tile_only {
+            println!("\nLayer counts exclude buffer-only parts.");
+        }
+        print!(
             "\n{:<26} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}",
             "Layer", "Features A", "Features B", "B - A", "Vertices A", "Vertices B", "B - A"
         );
+        if args.counts.parts {
+            print!(" {:>12} {:>12} {:>12}", "Parts A", "Parts B", "B - A");
+        }
+        if args.counts.length {
+            print!(
+                " {:>16} {:>16} {:>16}",
+                "Length A (px)", "Length B (px)", "B - A"
+            );
+        }
+        println!();
         for (name, l) in layers {
-            println!(
+            print!(
                 "{name:<26} {:>12} {:>12} {:+12} {:>12} {:>12} {:+12}",
                 l.features_a,
                 l.features_b,
@@ -407,6 +441,13 @@ pub fn run(args: CompareArgs) -> Result<()> {
                 l.vertices_b,
                 i128::from(l.vertices_b) - i128::from(l.vertices_a)
             );
+            if let (Some(a), Some(b)) = (l.parts_a, l.parts_b) {
+                print!(" {a:>12} {b:>12} {:+12}", i128::from(b) - i128::from(a));
+            }
+            if let (Some(a), Some(b)) = (l.line_length_px_a, l.line_length_px_b) {
+                print!(" {a:>16.3} {b:>16.3} {:+16.3}", b - a);
+            }
+            println!();
         }
     }
     Ok(())

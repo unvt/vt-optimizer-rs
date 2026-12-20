@@ -156,6 +156,8 @@ pub struct InspectArgs {
     /// Include per-layer stats (expensive; requires reading and decoding tiles).
     #[arg(long, default_value_t = false)]
     pub include_layer_list: bool,
+    #[command(flatten)]
+    pub counts: crate::counting::CountOptions,
 
     /// Tile summary detail level (full or compact).
     #[arg(long, value_enum, default_value_t = TileInfoFormat::Full)]
@@ -307,6 +309,8 @@ pub struct CompareArgs {
     /// Decode the selected MVT/MLT tiles to compare layer counts.
     #[arg(long)]
     pub include_layer_list: bool,
+    #[command(flatten)]
+    pub counts: crate::counting::CountOptions,
     /// Maximum examples per category.
     #[arg(long, default_value_t = 10)]
     pub topn: usize,

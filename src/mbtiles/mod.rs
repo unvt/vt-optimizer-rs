@@ -1,3 +1,4 @@
+use crate::counting::{CountOptions, LayerAccum, accumulate_mvt};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -35,165 +36,6 @@ fn fetch_tile_data(conn: &Connection, coord: TileCoord) -> Result<Option<Vec<u8>
     } else {
         Ok(None)
     }
-}
-
-struct LayerAccum {
-    feature_count: u64,
-    vertex_count: u64,
-    property_keys: HashSet<String>,
-    property_values: HashSet<String>,
-}
-
-impl LayerAccum {
-    fn new() -> Self {
-        Self {
-            feature_count: 0,
-            vertex_count: 0,
-            property_keys: HashSet::new(),
-            property_values: HashSet::new(),
-        }
-    }
-}
-
-fn build_file_layer_list(
-    conn: &Connection,
-    sample: Option<&SampleSpec>,
-    total_tiles: u64,
-    zoom: Option<u8>,
-    no_progress: bool,
-) -> Result<Vec<FileLayerSummary>> {
-    let data_expr = tiles_data_expr(conn)?;
-    let source = tiles_source_clause(conn)?;
-    let zoom_col = if source == "tiles" {
-        "zoom_level"
-    } else {
-        "map.zoom_level"
-    };
-    let query = format!("SELECT {zoom_col}, {data_expr} FROM {source}");
-    let mut stmt = conn.prepare(&query).context("prepare layer list scan")?;
-    let mut rows = stmt.query([]).context("query layer list scan")?;
-
-    let mut index: u64 = 0;
-    let mut tiles: Vec<Vec<u8>> = Vec::new();
-    let read_progress = if no_progress {
-        ProgressBar::hidden()
-    } else if total_tiles > 0 {
-        let bar = make_progress_bar(total_tiles);
-        bar.set_message("reading layers");
-        bar
-    } else {
-        let spinner = ProgressBar::new_spinner();
-        spinner.set_draw_target(ProgressDrawTarget::stderr_with_hz(20));
-        spinner.set_style(
-            ProgressStyle::with_template("[{elapsed_precise}] {spinner:.cyan} {msg}")
-                .unwrap()
-                .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]),
-        );
-        spinner.set_message("reading layers");
-        spinner.enable_steady_tick(Duration::from_millis(80));
-        spinner
-    };
-
-    while let Some(row) = rows.next().context("read layer list row")? {
-        let row_zoom: u8 = row.get(0)?;
-        if let Some(target) = zoom
-            && row_zoom != target
-        {
-            continue;
-        }
-        index += 1;
-        if !include_sample(index, total_tiles, sample) {
-            continue;
-        }
-        let data: Vec<u8> = row.get(1)?;
-        tiles.push(data);
-
-        if let Some(SampleSpec::Count(limit)) = sample
-            && index >= *limit
-        {
-            break;
-        }
-
-        if index == 1 || index.is_multiple_of(100) {
-            read_progress.set_position(index);
-        }
-    }
-
-    read_progress.set_position(index);
-    read_progress.finish();
-
-    let processing = if no_progress {
-        ProgressBar::hidden()
-    } else {
-        let bar = make_progress_bar(tiles.len() as u64);
-        bar.set_message("processing layers");
-        bar
-    };
-
-    let map = tiles
-        .into_par_iter()
-        .map(|data| {
-            let result = (|| -> Result<BTreeMap<String, LayerAccum>> {
-                let payload = decode_tile_payload(&data)?;
-                let reader = Reader::new(payload)
-                    .map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
-                let layers = reader
-                    .get_layer_metadata()
-                    .map_err(|err| anyhow::anyhow!("read layer metadata: {err}"))?;
-                let mut local = BTreeMap::new();
-                for layer in layers {
-                    let entry = local
-                        .entry(layer.name.clone())
-                        .or_insert_with(LayerAccum::new);
-                    entry.feature_count += layer.feature_count as u64;
-                    let features = reader
-                        .get_features(layer.layer_index)
-                        .map_err(|err| anyhow::anyhow!("read layer features: {err}"))?;
-                    for feature in features {
-                        entry.vertex_count += count_vertices(&feature.geometry) as u64;
-                        if let Some(props) = feature.properties {
-                            for (key, value) in props {
-                                entry.property_keys.insert(key);
-                                entry.property_values.insert(format_property_value(&value));
-                            }
-                        }
-                    }
-                }
-                Ok(local)
-            })();
-            processing.inc(1);
-            result
-        })
-        .reduce(
-            || Ok(BTreeMap::new()),
-            |left, right| -> Result<BTreeMap<String, LayerAccum>> {
-                let mut left = left?;
-                let right = right?;
-                for (name, accum) in right {
-                    let entry = left.entry(name).or_insert_with(LayerAccum::new);
-                    entry.feature_count += accum.feature_count;
-                    entry.vertex_count += accum.vertex_count;
-                    entry.property_keys.extend(accum.property_keys);
-                    entry.property_values.extend(accum.property_values);
-                }
-                Ok(left)
-            },
-        )?;
-
-    processing.finish();
-
-    let mut result = map
-        .into_iter()
-        .map(|(name, accum)| FileLayerSummary {
-            name,
-            vertex_count: accum.vertex_count,
-            feature_count: accum.feature_count,
-            property_key_count: accum.property_keys.len(),
-            property_value_count: accum.property_values.len(),
-        })
-        .collect::<Vec<_>>();
-    result.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(result)
 }
 
 fn build_tile_summary(
@@ -815,8 +657,14 @@ pub fn inspect_mbtiles(path: &Path) -> Result<MbtilesReport> {
     inspect_mbtiles_with_options(path, InspectOptions::default())
 }
 
-#[allow(clippy::unnecessary_unwrap)]
 pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Result<MbtilesReport> {
+    inspect_mbtiles_with_counts(path, options, CountOptions::default())
+}
+pub fn inspect_mbtiles_with_counts(
+    path: &Path,
+    options: InspectOptions,
+    counts: CountOptions,
+) -> Result<MbtilesReport> {
     ensure_mbtiles_path(path)?;
     let conn = open_readonly_mbtiles(path)?;
     apply_read_pragmas(&conn)?;
@@ -924,8 +772,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         Vec::with_capacity(0)
     };
 
-    // Collect layer information from sampled tiles
-    let collect_layers = options.sample.is_some() && options.include_layer_list;
+    // Decode during the scan instead of buffering the full archive.
+    let collect_layers = options.include_layer_list || counts.enabled();
     let mut layer_accums: BTreeMap<String, LayerAccum> = BTreeMap::new();
 
     let zoom_counts_for_scan = if let Some(counts) = zoom_counts.as_ref() {
@@ -960,7 +808,6 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         used: u64,
     }
 
-    // When sampling and need layer list, fetch tile_data too for layer extraction
     let need_tile_data = collect_layers;
     let query = select_tiles_query_by_zoom(&conn, need_tile_data)?;
     let query_with_column_range =
@@ -1069,28 +916,12 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                     tile_sizes.push(length);
                 }
 
-                if collect_layers
-                    && tile_data.is_some()
-                    && let Ok(payload) = decode_tile_payload(tile_data.as_ref().unwrap())
-                    && let Ok(reader) = Reader::new(payload)
-                    && let Ok(layers) = reader.get_layer_metadata()
-                {
-                    for layer in layers {
-                        let entry = layer_accums
-                            .entry(layer.name.clone())
-                            .or_insert_with(LayerAccum::new);
-                        entry.feature_count += layer.feature_count as u64;
-                        if let Ok(features) = reader.get_features(layer.layer_index) {
-                            for feature in features {
-                                entry.vertex_count += count_vertices(&feature.geometry) as u64;
-                                if let Some(props) = feature.properties {
-                                    for (key, value) in props {
-                                        entry.property_keys.insert(key.clone());
-                                        entry.property_values.insert(format_property_value(&value));
-                                    }
-                                }
-                            }
-                        }
+                if collect_layers && let Some(data) = tile_data {
+                    let result = decode_tile_payload(&data)
+                        .and_then(|payload| accumulate_mvt(&mut layer_accums, payload, 1, counts));
+                    // Legacy sampling tolerates undecodable tiles.
+                    if options.sample.is_none() || counts.enabled() {
+                        result?;
                     }
                 }
 
@@ -1171,14 +1002,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         }
         if collect_layers {
             for (name, layer_accum) in accum.layer_accums {
-                let target = entry
-                    .layer_accums
-                    .entry(name)
-                    .or_insert_with(LayerAccum::new);
-                target.feature_count += layer_accum.feature_count;
-                target.vertex_count += layer_accum.vertex_count;
-                target.property_keys.extend(layer_accum.property_keys);
-                target.property_values.extend(layer_accum.property_values);
+                let target = entry.layer_accums.entry(name).or_default();
+                target.merge(layer_accum);
             }
         }
         if topn > 0 {
@@ -1210,11 +1035,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         }
         if collect_layers {
             for (name, layer_accum) in accum.layer_accums {
-                let entry = layer_accums.entry(name).or_insert_with(LayerAccum::new);
-                entry.feature_count += layer_accum.feature_count;
-                entry.vertex_count += layer_accum.vertex_count;
-                entry.property_keys.extend(layer_accum.property_keys);
-                entry.property_values.extend(layer_accum.property_values);
+                let entry = layer_accums.entry(name).or_default();
+                entry.merge(layer_accum);
             }
         }
         if topn > 0 {
@@ -1344,32 +1166,10 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         }
     }
 
-    // Build layer list from collected samples or full scan
-    let mut file_layers = if collect_layers && !layer_accums.is_empty() {
-        // Build from sampled tiles
-        let mut result = layer_accums
-            .into_iter()
-            .map(|(name, accum)| FileLayerSummary {
-                name,
-                vertex_count: accum.vertex_count,
-                feature_count: accum.feature_count,
-                property_key_count: accum.property_keys.len(),
-                property_value_count: accum.property_values.len(),
-            })
-            .collect::<Vec<_>>();
-        result.sort_by(|a, b| a.name.cmp(&b.name));
-        result
-    } else if options.include_layer_list && options.sample.is_none() {
-        build_file_layer_list(
-            &conn,
-            options.sample.as_ref(),
-            total_tiles,
-            options.zoom,
-            options.no_progress,
-        )?
-    } else {
-        Vec::new()
-    };
+    let mut file_layers = layer_accums
+        .into_iter()
+        .map(|(name, accum)| accum.summary(name, counts))
+        .collect::<Vec<_>>();
     if !options.layers.is_empty() {
         let filter: HashSet<&str> = options.layers.iter().map(|s| s.as_str()).collect();
         file_layers.retain(|layer| filter.contains(layer.name.as_str()));
@@ -1401,7 +1201,9 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
         zoom_counts = Some(fetch_zoom_counts(&conn)?);
     }
 
-    let histogram = if options.histogram_buckets > 0 && min_len.is_some() {
+    let histogram = if options.histogram_buckets > 0
+        && let (Some(min), Some(max)) = (min_len, max_len)
+    {
         let (level_tiles_used, level_bytes_used) = if let Some(target) = options.zoom {
             by_zoom
                 .iter()
@@ -1419,8 +1221,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                 level_tiles_used,
                 level_bytes_used,
                 options.histogram_buckets,
-                min_len.unwrap(),
-                max_len.unwrap(),
+                min,
+                max,
                 options.max_tile_bytes,
             )
         } else {
@@ -1432,8 +1234,8 @@ pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Res
                 level_tiles_used,
                 level_bytes_used,
                 options.histogram_buckets,
-                min_len.unwrap(),
-                max_len.unwrap(),
+                min,
+                max,
                 options.zoom,
                 options.max_tile_bytes,
                 options.no_progress,

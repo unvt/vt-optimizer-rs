@@ -9,6 +9,7 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 ## [Unreleased]
 
 ### Added
+- Extract and simplify individual MLT tiles from PMTiles v3, preserving feature IDs, properties and layer extents.
 - Optimize MLT in PMTiles v3 using style visibility and feature filters while preserving MLT output.
 - Compare PMTiles coverage, stored bytes and optional MVT/MLT layer counts with `vt-optimizer compare a.pmtiles b.pmtiles`.
 - Inspect MLT layers in PMTiles v3 and show individual PMTiles tile summaries for MVT and MLT.

@@ -1354,6 +1354,29 @@ pub fn prune_pmtiles_with_options(
     Ok(stats)
 }
 
+// A single-tile archive should open on the selected XYZ tile, even if the
+// original archive was centered on a different continent.
+fn set_tile_bounds(header: &mut Header, coord: TileCoord) {
+    let scale = 2_f64.powi(i32::from(coord.zoom));
+    let x = f64::from(coord.x);
+    let y = f64::from(coord.y);
+    let longitude = |x: f64| ((x / scale * 360.0 - 180.0) * 1e7).round() as i32;
+    let latitude = |y: f64| {
+        ((std::f64::consts::PI * (1.0 - 2.0 * y / scale))
+            .sinh()
+            .atan()
+            .to_degrees()
+            * 1e7)
+            .round() as i32
+    };
+    header.min_longitude = longitude(x);
+    header.max_longitude = longitude(x + 1.0);
+    header.min_latitude = latitude(y + 1.0);
+    header.max_latitude = latitude(y);
+    header.center_longitude = longitude(x + 0.5);
+    header.center_latitude = latitude(y + 0.5);
+}
+
 pub fn simplify_pmtiles_tile(
     input: &Path,
     output: &Path,
@@ -1369,11 +1392,38 @@ pub fn simplify_pmtiles_tile(
     let header = read_header(&file).context("read header")?;
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
-    let metadata = read_metadata_section(&file, &header)?;
-
     let (target_id, data) = read_target_tile(&file, &header, root_entries, coord)?;
     let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
     let keep_layers: HashSet<String> = layers.iter().cloned().collect();
+    if header.tile_type == TILE_TYPE_MLT {
+        let mut header = header;
+        set_tile_bounds(&mut header, coord);
+        let mut retained = HashSet::new();
+        let (filtered, stats) =
+            super::mlt::simplify(&payload, &keep_layers, tolerance, &mut retained)
+                .context("simplify MLT tile")?;
+        let encoded = if filtered == payload {
+            data
+        } else {
+            super::optimize_mlt::compress(&filtered, header.tile_compression)?
+        };
+        let entry = Entry {
+            tile_id: target_id,
+            offset: 0,
+            length: encoded.len().try_into()?,
+            run_length: 1,
+        };
+        super::optimize_mlt::write_archive(
+            &file,
+            header,
+            output,
+            &retained,
+            &[entry],
+            encoded.as_slice(),
+        )?;
+        return Ok(stats);
+    }
+    let metadata = read_metadata_section(&file, &header)?;
     let (filtered, stats) = simplify_tile_payload(&payload, &keep_layers, tolerance)?;
     let tile_data = encode_tile_payload_pmtiles(&filtered, header.tile_compression)?;
 

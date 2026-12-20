@@ -1,7 +1,7 @@
 # vt-optimizer-rs
 
 A Rust CLI for inspecting, comparing, and optimizing vector tiles.
-Use [`inspect`](#inspect), [`compare`](#compare) and [`optimize`](#optimize) with PMTiles v3 archives
+Use [`inspect`](#inspect), [`compare`](#compare), [`optimize`](#optimize) and [`simplify`](#simplify) with PMTiles v3 archives
 containing **Mapbox Vector Tiles (MVT)** or **MapLibre Tiles (MLT)**.
 You can also inspect and optimize MVT in MBTiles.
 
@@ -63,7 +63,7 @@ PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
 are detected automatically. Use `--include-layer-list` to decode selected
 tiles and aggregate feature, vertex and distinct property counts. Use
 `--tile z/x/y --summary` for a single XYZ tile. MLT is supported in
-PMTiles only. Simplification requires MVT.
+PMTiles only.
 
 ```bash
 vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
@@ -178,6 +178,24 @@ vt-optimizer copy /path/to/tiles.mbtiles --output /path/to/tiles.copy.mbtiles
 ```
 
 ### Simplify
+
+Extract one XYZ tile into a new archive. For MLT in PMTiles v3, the output
+remains MLT with the original compression, feature IDs, properties and
+layer extents. Repeat `--layer` to select several layers or omit it to
+keep all layers. A positive `--tolerance` simplifies lines and polygon rings
+in tile coordinate units. Omit it to extract without simplifying.
+
+```bash
+vt-optimizer simplify tokyo-cosmotiler-shortbread.pmtiles \
+  --z 14 --x 14554 --y 6449 --layer streets --tolerance 1 \
+  --output streets.pmtiles
+vt-optimizer compare tokyo-cosmotiler-shortbread.pmtiles streets.pmtiles \
+  --tile 14/14554/6449
+```
+
+The command reports feature and vertex counts. Fewer vertices can still
+produce a larger compressed tile. Shared boundaries are simplified
+independently, so check for gaps or overlaps before using the result.
 
 ```bash
 # MBTiles: simplify a single tile (z/x/y) with tolerance

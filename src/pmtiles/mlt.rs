@@ -65,13 +65,7 @@ impl Pruner<'_> {
         let mut decoder = Decoder::default();
         let mut remaining = payload;
         for raw in Parser::default().parse_layers(payload)? {
-            // Preserve the original length prefix, dictionaries and streams for intact layers.
-            let before = remaining;
-            let len = remaining.read_u32_varint()? as usize;
-            remaining = remaining
-                .get(len..)
-                .ok_or_else(|| anyhow::anyhow!("truncated MLT layer"))?;
-            let original = &before[..before.len() - remaining.len()];
+            let original = take_layer(&mut remaining)?;
             let ParsedLayer::Tag01(layer) = raw.decode_all(&mut decoder)? else {
                 anyhow::bail!("unsupported MLT layer tag");
             };
@@ -133,4 +127,76 @@ impl Pruner<'_> {
         }
         Ok(result)
     }
+}
+
+fn take_layer<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8]> {
+    // Preserve the original length prefix, dictionaries and streams for intact layers.
+    let before = *remaining;
+    let len = remaining.read_u32_varint()? as usize;
+    *remaining = remaining
+        .get(len..)
+        .ok_or_else(|| anyhow::anyhow!("truncated MLT layer"))?;
+    Ok(&before[..before.len() - remaining.len()])
+}
+
+pub(super) fn simplify(
+    payload: &[u8],
+    keep: &std::collections::HashSet<String>,
+    tolerance: Option<f64>,
+    retained: &mut std::collections::HashSet<String>,
+) -> Result<(Vec<u8>, crate::mbtiles::SimplifyStats)> {
+    use crate::mbtiles::{SimplifyStats, simplify_geometry};
+    let mut stats = SimplifyStats {
+        feature_count: 0,
+        vertices_before: 0,
+        vertices_after: 0,
+    };
+    let mut result = Vec::new();
+    let mut decoder = Decoder::default();
+    let mut remaining = payload;
+    for raw in Parser::default().parse_layers(payload)? {
+        let original = take_layer(&mut remaining)?;
+        let Some(name) = raw.name() else {
+            anyhow::bail!("unsupported MLT layer tag")
+        };
+        if !keep.is_empty() && !keep.contains(name) {
+            continue;
+        }
+        retained.insert(name.to_owned());
+        let layer = raw
+            .into_tile(&mut decoder)?
+            .ok_or_else(|| anyhow::anyhow!("unsupported MLT layer tag"))?;
+        let mut builder = layer.builder_like();
+        let keys = builder.add_properties_like(&layer)?;
+        let mut changed = false;
+        for feature in layer.features() {
+            stats.feature_count += 1;
+            let geometry = feature.geometry();
+            let before = count_vertices(geometry) as u64;
+            stats.vertices_before += before;
+            let Some(value) = tolerance.filter(|v| *v > 0.0) else {
+                stats.vertices_after += before;
+                continue;
+            };
+            let simplified = simplify_geometry(geometry, value);
+            stats.vertices_after += count_vertices(&simplified) as u64;
+            changed |= &simplified != geometry;
+            let mut row = builder.feature(simplified);
+            row.id(feature.id());
+            for (key, prop) in keys.iter().zip(feature.properties()) {
+                row.property(*key, prop.clone())?;
+            }
+            row.finish()?;
+        }
+        if changed {
+            result.extend(
+                builder
+                    .finish()
+                    .encode(EncoderConfig::from_profile(Profile::FastEncoding))?,
+            );
+        } else {
+            result.extend_from_slice(original);
+        }
+    }
+    Ok((result, stats))
 }

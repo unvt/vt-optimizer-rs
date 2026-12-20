@@ -115,6 +115,25 @@ impl MapboxStyle {
         feature: &mvt_reader::feature::Feature,
         unknown_counter: &mut usize,
     ) -> FilterResult {
+        self.evaluate_feature(layer_name, zoom, feature, unknown_counter)
+    }
+
+    pub(crate) fn needs_filter(&self, name: &str, zoom: u8) -> bool {
+        self.layers_by_source_layer.get(name).is_some_and(|layers| {
+            layers
+                .iter()
+                .filter(|l| l.is_visible_on_zoom(zoom) && l.is_rendered(zoom))
+                .all(|l| l.filter.is_some())
+        })
+    }
+
+    pub(crate) fn evaluate_feature(
+        &self,
+        layer_name: &str,
+        zoom: u8,
+        feature: &impl StyleFeature,
+        unknown_counter: &mut usize,
+    ) -> FilterResult {
         let Some(layers) = self.layers_by_source_layer.get(layer_name) else {
             return FilterResult::False;
         };
@@ -152,7 +171,7 @@ pub enum FilterResult {
 }
 
 #[derive(Debug, Clone)]
-enum FilterValue {
+pub(crate) enum FilterValue {
     String(String),
     Number(f64),
     Bool(bool),
@@ -210,7 +229,7 @@ enum Filter {
 }
 
 impl Filter {
-    fn evaluate(&self, feature: &mvt_reader::feature::Feature, zoom: u8) -> FilterResult {
+    fn evaluate(&self, feature: &impl StyleFeature, zoom: u8) -> FilterResult {
         match self {
             Filter::Eq(left, right) => match (
                 eval_expr(left, feature, zoom),
@@ -303,45 +322,83 @@ impl FilterResult {
     }
 }
 
-fn feature_has_key(feature: &mvt_reader::feature::Feature, key: &FilterKey) -> bool {
-    match key {
-        FilterKey::Type | FilterKey::Zoom => true,
-        FilterKey::Property(name) => feature
-            .properties
-            .as_ref()
-            .map(|props| props.contains_key(name))
-            .unwrap_or(false),
+pub(crate) trait StyleFeature {
+    fn kind(&self) -> &'static str;
+    fn property(&self, name: &str) -> Option<FilterValue>;
+    fn has(&self, name: &str) -> bool {
+        self.property(name).is_some()
     }
 }
 
-fn feature_value_by_key(
-    feature: &mvt_reader::feature::Feature,
-    key: &FilterKey,
-    zoom: u8,
-) -> Option<FilterValue> {
-    match key {
-        FilterKey::Type => Some(FilterValue::String(feature_type(feature).to_string())),
-        FilterKey::Zoom => Some(FilterValue::Number(zoom as f64)),
-        FilterKey::Property(name) => {
-            let props = feature.properties.as_ref()?;
-            let value = props.get(name)?;
-            match value {
-                mvt_reader::feature::Value::String(text) => Some(FilterValue::String(text.clone())),
-                mvt_reader::feature::Value::Float(val) => Some(FilterValue::Number(*val as f64)),
-                mvt_reader::feature::Value::Double(val) => Some(FilterValue::Number(*val)),
-                mvt_reader::feature::Value::Int(val) => Some(FilterValue::Number(*val as f64)),
-                mvt_reader::feature::Value::UInt(val) => Some(FilterValue::Number(*val as f64)),
-                mvt_reader::feature::Value::SInt(val) => Some(FilterValue::Number(*val as f64)),
-                mvt_reader::feature::Value::Bool(val) => Some(FilterValue::Bool(*val)),
-                mvt_reader::feature::Value::Null => None,
-            }
+impl StyleFeature for mvt_reader::feature::Feature {
+    fn kind(&self) -> &'static str {
+        geometry_type(&self.geometry)
+    }
+    fn has(&self, name: &str) -> bool {
+        self.properties
+            .as_ref()
+            .is_some_and(|p| p.contains_key(name))
+    }
+    fn property(&self, name: &str) -> Option<FilterValue> {
+        let props = self.properties.as_ref()?;
+        let value = props.get(name)?;
+        match value {
+            mvt_reader::feature::Value::String(text) => Some(FilterValue::String(text.clone())),
+            mvt_reader::feature::Value::Float(val) => Some(FilterValue::Number(*val as f64)),
+            mvt_reader::feature::Value::Double(val) => Some(FilterValue::Number(*val)),
+            mvt_reader::feature::Value::Int(val) => Some(FilterValue::Number(*val as f64)),
+            mvt_reader::feature::Value::UInt(val) => Some(FilterValue::Number(*val as f64)),
+            mvt_reader::feature::Value::SInt(val) => Some(FilterValue::Number(*val as f64)),
+            mvt_reader::feature::Value::Bool(val) => Some(FilterValue::Bool(*val)),
+            mvt_reader::feature::Value::Null => None,
         }
     }
 }
 
-fn feature_type(feature: &mvt_reader::feature::Feature) -> &'static str {
+impl StyleFeature for mlt_core::FeatureRef<'_, '_> {
+    fn kind(&self) -> &'static str {
+        geometry_type(self.geometry())
+    }
+    fn property(&self, name: &str) -> Option<FilterValue> {
+        use mlt_core::PropValueRef as V;
+        let value = self.iter_properties().find(|c| c.name() == name)?.value();
+        Some(match value {
+            V::Str(v) => FilterValue::String(v.to_owned()),
+            V::Bool(v) => FilterValue::Bool(v),
+            V::I8(v) => FilterValue::Number(v.into()),
+            V::U8(v) => FilterValue::Number(v.into()),
+            V::I32(v) => FilterValue::Number(v.into()),
+            V::U32(v) => FilterValue::Number(v.into()),
+            V::I64(v) => FilterValue::Number(v as f64),
+            V::U64(v) => FilterValue::Number(v as f64),
+            V::F32(v) => FilterValue::Number(v.into()),
+            V::F64(v) => FilterValue::Number(v),
+        })
+    }
+}
+
+fn feature_has_key(feature: &impl StyleFeature, key: &FilterKey) -> bool {
+    match key {
+        FilterKey::Type | FilterKey::Zoom => true,
+        FilterKey::Property(name) => feature.has(name),
+    }
+}
+
+fn feature_value_by_key(
+    feature: &impl StyleFeature,
+    key: &FilterKey,
+    zoom: u8,
+) -> Option<FilterValue> {
+    match key {
+        FilterKey::Type => Some(FilterValue::String(feature.kind().to_string())),
+        FilterKey::Zoom => Some(FilterValue::Number(zoom as f64)),
+        FilterKey::Property(name) => feature.property(name),
+    }
+}
+
+fn geometry_type<T: geo_types::CoordNum>(geometry: &geo_types::Geometry<T>) -> &'static str {
     use geo_types::Geometry;
-    match feature.geometry {
+    match geometry {
         Geometry::Point(_) | Geometry::MultiPoint(_) => "Point",
         Geometry::LineString(_) | Geometry::MultiLineString(_) | Geometry::Line(_) => "LineString",
         Geometry::Polygon(_)
@@ -589,12 +646,12 @@ fn expr_from_key(key: FilterKey) -> Expr {
     }
 }
 
-fn eval_expr(expr: &Expr, feature: &mvt_reader::feature::Feature, zoom: u8) -> Option<FilterValue> {
+fn eval_expr(expr: &Expr, feature: &impl StyleFeature, zoom: u8) -> Option<FilterValue> {
     match expr {
         Expr::Literal(value) => Some(value.clone()),
         Expr::Get(name) => feature_value_by_key(feature, &FilterKey::Property(name.clone()), zoom),
         Expr::Zoom => Some(FilterValue::Number(zoom as f64)),
-        Expr::Type => Some(FilterValue::String(feature_type(feature).to_string())),
+        Expr::Type => Some(FilterValue::String(feature.kind().to_string())),
         Expr::Coalesce(items) => {
             for item in items {
                 if let Some(value) = eval_expr(item, feature, zoom) {

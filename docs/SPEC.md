@@ -94,10 +94,10 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.3 タイルデータ（MVT / MLT）
 
-* `inspect` と `compare` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
+* `inspect`、`compare`、`optimize` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
-* MLT の MBTiles 入力、最適化、簡略化、出力は対象外。
+* MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換、MLT の簡略化は対象外。
 
 
 * `.mvt` / `.pbf` は Protocol Buffers ベース。
@@ -186,6 +186,13 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
   * `--include-layer-list`: レイヤー統計を出力する（明示指定がない場合は省略）
 
 ### 4.5 optimize
+
+MLT の場合、入力と同じタイル形式・圧縮方式（非圧縮、gzip、Brotli）で PMTiles に書き出す。
+
+* `layer` と `vt-compat` はレイヤーの可視性を、既定の `layer+filter` は地物のフィルターも評価する。判定不能時は `--unknown-filter keep|drop` に従う。
+* 残す地物が一部の場合のみ MLT に再エンコードする。地物 ID、座標、extent、属性を維持し、変更のないレイヤーは元のバイト列を使う。
+* 複数のズームをまたぐ連続タイルはズームごとに評価する。既定では空になったタイルの座標も保持し、`--drop-empty-tiles` 指定時に除外する。
+* 出力タイルからズーム範囲を再計算し、`vector_layers` の削除済みレイヤーと古い `tilestats` を除く。出力ディレクトリにタイル本体の一時ファイルと完成版を作成する。
 
 入力：tileset + style JSON（任意）
 出力：tileset（入力と同一フォーマットのみ）

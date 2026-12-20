@@ -1,9 +1,9 @@
 # vt-optimizer-rs
 
 A Rust CLI for inspecting, comparing, and optimizing vector tiles.
-Use [`inspect`](#inspect) and [`compare`](#compare) with PMTiles v3 archives
+Use [`inspect`](#inspect), [`compare`](#compare) and [`optimize`](#optimize) with PMTiles v3 archives
 containing **Mapbox Vector Tiles (MVT)** or **MapLibre Tiles (MLT)**.
-You can also inspect MVT in MBTiles and optimize MVT in either archive format.
+You can also inspect and optimize MVT in MBTiles.
 
 This project is inspired by and aims to be compatible with ibesora's vt-optimizer. See the original project for reference: https://github.com/ibesora/vt-optimizer
 
@@ -62,8 +62,8 @@ If you want vt-optimizer-style usage, see the Legacy section first.
 PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
 are detected automatically. Use `--include-layer-list` to decode selected
 tiles and aggregate feature, vertex and distinct property counts. Use
-`--tile z/x/y --summary` for a single XYZ tile. MLT support is limited to
-PMTiles inspection and comparison. Optimization and simplification require MVT.
+`--tile z/x/y --summary` for a single XYZ tile. MLT is supported in
+PMTiles only. Simplification requires MVT.
 
 ```bash
 vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
@@ -114,6 +114,33 @@ geometry or attribute equality. Differences are reported with exit status 0.
 Read and decode errors return a nonzero status.
 
 ### Optimize
+
+For MLT input, `optimize` writes MLT back to PMTiles v3. The default
+`layer+filter` mode evaluates style visibility and feature filters at each
+zoom. Intact layers keep their original encoded bytes. Only layers with
+a subset of features remaining are re-encoded. Use `--style-mode layer`
+to apply visibility rules alone, or `--drop-empty-tiles` to omit empty
+coordinates. Supported MLT compression modes are none, gzip and Brotli.
+
+For example, save this style as `roads.json` to select primary roads in
+Shortbread tiles. The example drops features with an unknown filter result,
+including those missing `kind`.
+
+```json
+{
+  "version": 8,
+  "sources": {"osm": {"type": "vector", "tiles": ["https://example.org/{z}/{x}/{y}.mlt"]}},
+  "layers": [{
+    "id": "primary", "type": "line", "source": "osm", "source-layer": "streets",
+    "filter": ["==", ["get", "kind"], "primary"]
+  }]
+}
+```
+
+```bash
+vt-optimizer optimize tokyo-mlt.pmtiles --style roads.json --unknown-filter drop --output roads.pmtiles
+vt-optimizer compare tokyo-mlt.pmtiles roads.pmtiles --include-layer-list
+```
 
 ```bash
 # style-based pruning (layer+filter)

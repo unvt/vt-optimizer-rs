@@ -761,7 +761,7 @@ pub fn collect_top_tiles_from_entries(
 
 const TILE_TYPE_MLT: u8 = 0x06;
 
-fn accumulate_layers(
+pub(crate) fn accumulate_layers(
     map: &mut BTreeMap<String, LayerAccum>,
     tile_type: u8,
     payload: Vec<u8>,

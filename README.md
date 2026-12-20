@@ -51,7 +51,7 @@ PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
 are detected automatically. Use `--include-layer-list` to decode selected
 tiles and aggregate feature, vertex and distinct property counts. Use
 `--tile z/x/y --summary` for a single XYZ tile. MLT support is limited to
-PMTiles inspection. Optimization and simplification require MVT.
+PMTiles inspection and comparison. Optimization and simplification require MVT.
 
 ```bash
 vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
@@ -71,6 +71,28 @@ vt-optimizer inspect /path/to/tiles.mbtiles --report-format json
 # NDJSON output
 vt-optimizer inspect /path/to/tiles.mbtiles --report-format ndjson
 ```
+
+### Compare
+
+```bash
+vt-optimizer compare a.pmtiles b.pmtiles
+vt-optimizer compare a.pmtiles b.pmtiles --zoom 14 --topn 5
+vt-optimizer compare a.pmtiles b.pmtiles --tile 14/14554/6449
+vt-optimizer compare a.pmtiles b.pmtiles --include-layer-list --report-format json
+```
+
+Use the first archive as the baseline. Positive deltas mean B is larger.
+The default comparison reads PMTiles v3 directories and reports XYZ coverage
+by zoom, examples unique to each side, and the largest absolute changes in
+stored size at shared coordinates. `--topn` limits each list (default 10).
+The file sizes include headers and indexes. The zoom totals count stored
+payload bytes once per XYZ, including references to shared data.
+
+`--include-layer-list` decodes selected MVT or MLT tiles and compares feature
+and vertex counts by layer, including coordinates unique to one side.
+`--tile` enables this automatically. Matching sizes or counts do not establish
+geometry or attribute equality. Differences are reported with exit status 0.
+Read and decode errors return a nonzero status.
 
 ### Optimize
 

@@ -9,6 +9,7 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 ## [Unreleased]
 
 ### Added
+- Compare PMTiles coverage, stored bytes and optional MVT/MLT layer counts with `vt-optimizer compare a.pmtiles b.pmtiles`.
 - Inspect MLT layers in PMTiles v3 and show individual PMTiles tile summaries for MVT and MLT.
 - Add before/after metrics to optimize reports (tile size, file size, features, vertices).
 

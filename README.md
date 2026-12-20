@@ -1,15 +1,21 @@
 # vt-optimizer-rs
 
-A fast CLI to inspect and optimize MBTiles/PMTiles vector tiles. It supports a vt-optimizer compatible legacy interface, modern Mapbox/MapLibre style filters, PMTiles output, and a `vt-compat` mode that mirrors vt-optimizer layer visibility behavior.
+A Rust CLI for inspecting, comparing, and optimizing vector tiles.
+Use [`inspect`](#inspect) and [`compare`](#compare) with PMTiles v3 archives
+containing **Mapbox Vector Tiles (MVT)** or **MapLibre Tiles (MLT)**.
+You can also inspect MVT in MBTiles and optimize MVT in either archive format.
 
 This project is inspired by and aims to be compatible with ibesora's vt-optimizer. See the original project for reference: https://github.com/ibesora/vt-optimizer
 
-vt-optimizer-rs provides rich CLI options so humans and AI can quickly and deeply inspect vector tiles and optimize them.
+The CLI supports Mapbox and MapLibre style filters, a legacy interface, and a `vt-compat` mode for vt-optimizer layer visibility behavior.
 See [docs/HOW_TO.md](docs/HOW_TO.md).
 
 ## Features
 
-- Inspect MBTiles/PMTiles with histograms, layer stats, and summaries
+- Inspect MBTiles and PMTiles with histograms, layer statistics, and summaries
+- Automatically detect MLT in PMTiles v3 and inspect individual XYZ tiles
+- Compare two PMTiles archives with `vt-optimizer compare a.pmtiles b.pmtiles` to find missing tiles and size changes
+- Use `compare --include-layer-list` to compare feature and vertex counts by layer
 - Optimize (prune) tiles using style visibility and filters
 - Simplify a target tile by z/x/y with optional tolerance
 - PMTiles input/output for optimize
@@ -37,6 +43,12 @@ cargo build --release
 
 # inspect a tileset
 ./target/release/vt-optimizer inspect /path/to/tiles.mbtiles
+
+# inspect MLT layers in a PMTiles archive
+./target/release/vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
+
+# compare two builds of the same area
+./target/release/vt-optimizer compare a.pmtiles b.pmtiles
 ```
 
 ## Usage
@@ -74,11 +86,18 @@ vt-optimizer inspect /path/to/tiles.mbtiles --report-format ndjson
 
 ### Compare
 
+The `compare` subcommand accepts two PMTiles v3 archives. Each can use MVT
+or MLT, so you can compare different encodings or two tile generators.
+
 ```bash
 vt-optimizer compare a.pmtiles b.pmtiles
 vt-optimizer compare a.pmtiles b.pmtiles --zoom 14 --topn 5
 vt-optimizer compare a.pmtiles b.pmtiles --tile 14/14554/6449
 vt-optimizer compare a.pmtiles b.pmtiles --include-layer-list --report-format json
+
+# compare Cosmotiler against a Planetiler baseline
+vt-optimizer compare tokyo-planetiler-shortbread-mlt.pmtiles \
+  tokyo-cosmotiler-shortbread.pmtiles --include-layer-list
 ```
 
 Use the first archive as the baseline. Positive deltas mean B is larger.

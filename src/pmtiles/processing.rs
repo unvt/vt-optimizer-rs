@@ -1780,6 +1780,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     }
     header.internal_compression = 0;
 
+    let metadata = super::copy_metadata::from_mbtiles(&conn, &mut header)?;
     let file = File::create(output)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header)?;
@@ -1789,6 +1790,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         .context("seek root directory")?;
     file.write_all(&dir_bytes).context("write root directory")?;
 
+    file.write_all(&metadata).context("write metadata")?;
     file.seek(SeekFrom::Start(header.data_offset))
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;
@@ -1832,6 +1834,7 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let tx = output_conn
         .transaction()
         .context("begin output transaction")?;
+    super::copy_metadata::to_mbtiles(&file, &header, &tx)?;
 
     for entry in entries {
         let mut data = vec![0u8; entry.length as usize];

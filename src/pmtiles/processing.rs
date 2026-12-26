@@ -321,6 +321,81 @@ pub fn read_directory_section(
     decode_directory(&decoded)
 }
 
+fn section_offset(base: u64, size: u64, entry: &Entry) -> Result<u64> {
+    let end = entry
+        .offset
+        .checked_add(u64::from(entry.length))
+        .context("PMTiles entry overflow")?;
+    anyhow::ensure!(end <= size, "PMTiles entry outside section");
+    base.checked_add(entry.offset)
+        .context("PMTiles offset overflow")
+}
+
+pub(crate) fn read_leaf(file: &File, header: &Header, entry: &Entry) -> Result<Vec<Entry>> {
+    anyhow::ensure!(entry.length > 0, "empty PMTiles leaf reference");
+    let offset = section_offset(header.leaf_offset, header.leaf_length, entry)?;
+    read_directory_section(file, header, offset, entry.length.into())
+}
+
+/// Walk the directory tree in tile ID order, yielding only payload runs.
+/// The caller can time leaf reads without counting time spent skipping runs.
+pub(crate) struct DirectoryCursor {
+    stack: Vec<std::vec::IntoIter<Entry>>,
+    previous_end: u64,
+}
+impl DirectoryCursor {
+    pub(crate) fn new(root: Vec<Entry>) -> Self {
+        Self {
+            stack: vec![root.into_iter()],
+            previous_end: 0,
+        }
+    }
+    pub(crate) fn next_entry(
+        &mut self,
+        range: &std::ops::Range<u64>,
+        mut load_leaf: impl FnMut(&Entry) -> Result<Vec<Entry>>,
+    ) -> Result<Option<(std::ops::Range<u64>, Entry)>> {
+        while let Some(entries) = self.stack.last_mut() {
+            let Some(entry) = entries.next() else {
+                self.stack.pop();
+                continue;
+            };
+            anyhow::ensure!(entry.tile_id < zoom_start_id(32), "invalid PMTiles tile ID");
+            if entry.tile_id >= range.end {
+                break;
+            }
+            if entry.run_length == 0 {
+                if entries
+                    .as_slice()
+                    .first()
+                    .is_some_and(|e| e.tile_id <= range.start)
+                {
+                    continue;
+                }
+                anyhow::ensure!(self.stack.len() < 4, "invalid PMTiles directory depth");
+                let leaf = load_leaf(&entry)?;
+                self.stack.push(leaf.into_iter());
+                continue;
+            }
+            let end = entry
+                .tile_id
+                .checked_add(u64::from(entry.run_length))
+                .context("tile range overflow")?;
+            anyhow::ensure!(
+                entry.tile_id >= self.previous_end && end <= zoom_start_id(32),
+                "invalid PMTiles tile range"
+            );
+            self.previous_end = end;
+            let ids = entry.tile_id.max(range.start)..end.min(range.end);
+            if ids.is_empty() {
+                continue;
+            }
+            return Ok(Some((ids, entry)));
+        }
+        Ok(None)
+    }
+}
+
 #[inline]
 fn zoom_start_id(z: u8) -> u64 {
     ((1u128 << (2 * z)) - 1) as u64 / 3
@@ -1805,13 +1880,8 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let header = read_header(&file).context("read header")?;
 
     let mut file = file;
-    file.seek(SeekFrom::Start(header.root_offset))
-        .context("seek root directory")?;
-    let mut dir_buf = vec![0u8; header.root_length as usize];
-    file.read_exact(&mut dir_buf)
-        .context("read root directory")?;
-    let dir_bytes = decode_internal_bytes(dir_buf, header.internal_compression)?;
-    let entries = decode_directory(&dir_bytes)?;
+    let root = read_directory_section(&file, &header, header.root_offset, header.root_length)?;
+    let mut directory = DirectoryCursor::new(root);
 
     let mut output_conn = Connection::open(output)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
@@ -1833,19 +1903,18 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
         .transaction()
         .context("begin output transaction")?;
 
-    for entry in entries {
-        let mut data = vec![0u8; entry.length as usize];
-        let data_offset = header.data_offset + entry.offset;
+    let range = 0..zoom_start_id(32);
+    while let Some((ids, entry)) = directory.next_entry(&range, |e| read_leaf(&file, &header, e))? {
+        let data_offset = section_offset(header.data_offset, header.data_length, &entry)?;
         file.seek(SeekFrom::Start(data_offset))
             .context("seek tile")?;
+        let mut data = vec![0; entry.length as usize];
         file.read_exact(&mut data).context("read tile data")?;
-
-        for i in 0..entry.run_length.max(1) {
-            let tile_id = entry.tile_id + i as u64;
+        for tile_id in ids {
             let (z, x, y) = tile_id_to_xyz(tile_id);
             tx.execute(
                 "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                (z as i64, x as i64, y as i64, data.clone()),
+                (z as i64, x as i64, y as i64, data.as_slice()),
             )
             .context("insert tile")?;
         }

@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub fn include_sample(index: u64, total: u64, sample: Option<&crate::mbtiles::SampleSpec>) -> bool {
     match sample {
@@ -809,15 +810,30 @@ fn counted_layers(
     let mut index: u64 = 0;
     let mut stack = vec![entries.to_vec()];
 
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let mut io_elapsed = Duration::ZERO;
+    let mut decompress_elapsed = Duration::ZERO;
+    let mut decode_elapsed = Duration::ZERO;
+    let mut dir_elapsed = Duration::ZERO;
+    let mut decoded_entries = 0u64;
+    let mut dir_reads = 0u64;
+    let mut bytes_read = 0u64;
+    let mut bytes_decoded = 0u64;
+
     while let Some(entries) = stack.pop() {
         for entry in entries.iter() {
             if entry.run_length == 0 {
                 if entry.length == 0 {
                     continue;
                 }
+                let t0 = debug_timing.then(Instant::now);
                 let leaf_offset = header.leaf_offset + entry.offset;
                 let leaf_entries =
                     read_directory_section(file, header, leaf_offset, entry.length as u64)?;
+                if let Some(t0) = t0 {
+                    dir_elapsed += t0.elapsed();
+                    dir_reads += 1;
+                }
                 stack.push(leaf_entries);
                 continue;
             }
@@ -842,14 +858,43 @@ fn counted_layers(
             if selected == 0 {
                 continue;
             }
+            let t_io = debug_timing.then(Instant::now);
             let data_offset = header.data_offset + entry.offset;
             let mut data = vec![0u8; entry.length as usize];
             file.seek(SeekFrom::Start(data_offset))
                 .context("seek tile data")?;
             file.read_exact(&mut data).context("read tile data")?;
+            if let Some(t_io) = t_io {
+                io_elapsed += t_io.elapsed();
+                bytes_read += data.len() as u64;
+            }
+            let t_dec = debug_timing.then(Instant::now);
             let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
+            if let Some(t_dec) = t_dec {
+                decompress_elapsed += t_dec.elapsed();
+                bytes_decoded += payload.len() as u64;
+            }
+            let t_acc = debug_timing.then(Instant::now);
             accumulate_layers(&mut map, header.tile_type, payload, selected, counts)?;
+            if let Some(t_acc) = t_acc {
+                decode_elapsed += t_acc.elapsed();
+                decoded_entries += 1;
+            }
         }
+    }
+    if debug_timing {
+        tracing::debug!(
+            phase = "counted_layers",
+            decoded_entries,
+            dir_reads,
+            bytes_read,
+            bytes_decoded,
+            dir_ms = dir_elapsed.as_secs_f64() * 1000.0,
+            io_ms = io_elapsed.as_secs_f64() * 1000.0,
+            decompress_ms = decompress_elapsed.as_secs_f64() * 1000.0,
+            decode_accum_ms = decode_elapsed.as_secs_f64() * 1000.0,
+            "pmtiles layer decode timing"
+        );
     }
 
     let mut result = map
@@ -984,6 +1029,9 @@ pub fn inspect_pmtiles_with_counts(
     counts: CountOptions,
 ) -> Result<MbtilesReport> {
     ensure_pmtiles_path(path)?;
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = Instant::now();
+    let t_open = Instant::now();
     let file = File::open(path)
         .with_context(|| format!("failed to open input pmtiles: {}", path.display()))?;
     let header = read_header(&file).context("read header")?;
@@ -992,6 +1040,14 @@ pub fn inspect_pmtiles_with_counts(
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)
             .context("read root directory")?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "open_and_root",
+            ms = t_open.elapsed().as_secs_f64() * 1000.0,
+            root_entries = root_entries.len(),
+            "inspect_pmtiles timing"
+        );
+    }
     let total_estimate = header
         .n_addressed_tiles
         .max(header.n_tile_entries)
@@ -1014,6 +1070,7 @@ pub fn inspect_pmtiles_with_counts(
         use_bar,
         options.no_progress,
     );
+    let t_counts = Instant::now();
     accumulate_tile_counts(
         &file,
         &header,
@@ -1029,10 +1086,19 @@ pub fn inspect_pmtiles_with_counts(
         options.max_tile_bytes,
         counting_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "accumulate_tile_counts",
+            ms = t_counts.elapsed().as_secs_f64() * 1000.0,
+            tile_count = overall.tile_count,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = counting_progress {
         progress.finish();
     }
 
+    let t_hist = Instant::now();
     let histogram = match (min_len, max_len) {
         (Some(min_len), Some(max_len)) => {
             let mut histogram_progress = progress_for_phase(
@@ -1061,6 +1127,13 @@ pub fn inspect_pmtiles_with_counts(
         }
         _ => Vec::new(),
     };
+    if debug_timing {
+        tracing::debug!(
+            phase = "build_histogram",
+            ms = t_hist.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
 
     let needs_top_tiles =
         options.topn > 0 || (options.bucket.is_some() && options.list_tiles.is_some());
@@ -1074,6 +1147,7 @@ pub fn inspect_pmtiles_with_counts(
     } else {
         None
     };
+    let t_top = Instant::now();
     let (top_tiles, bucket_tiles) = collect_top_tiles_from_entries(
         &file,
         &header,
@@ -1087,6 +1161,13 @@ pub fn inspect_pmtiles_with_counts(
         options.histogram_buckets,
         top_tiles_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "collect_top_tiles",
+            ms = t_top.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = top_tiles_progress {
         progress.finish();
     }
@@ -1097,6 +1178,7 @@ pub fn inspect_pmtiles_with_counts(
         use_bar,
         options.no_progress,
     );
+    let t_zhist = Instant::now();
     let histograms_by_zoom = build_zoom_histograms_from_entries(
         &file,
         &header,
@@ -1107,6 +1189,13 @@ pub fn inspect_pmtiles_with_counts(
         options.max_tile_bytes,
         histograms_by_zoom_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "build_zoom_histograms",
+            ms = t_zhist.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = histograms_by_zoom_progress {
         progress.finish();
     }
@@ -1120,6 +1209,7 @@ pub fn inspect_pmtiles_with_counts(
     } else {
         None
     };
+    let t_layers = Instant::now();
     let mut file_layers = counted_layers(
         &file,
         &header,
@@ -1129,6 +1219,14 @@ pub fn inspect_pmtiles_with_counts(
         layers_progress.as_mut(),
         counts,
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "counted_layers_total",
+            ms = t_layers.elapsed().as_secs_f64() * 1000.0,
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = layers_progress {
         progress.finish();
     }

@@ -17,6 +17,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
     vec::IntoIter,
 };
 
@@ -108,12 +109,27 @@ fn selection(args: &CompareArgs) -> Result<Range<u64>> {
     }
 }
 
+#[derive(Default)]
+struct CursorTiming {
+    dir_reads: u64,
+    dir_elapsed: Duration,
+    decoded_entries: u64,
+    bytes_read: u64,
+    bytes_decoded: u64,
+    io_elapsed: Duration,
+    decompress_elapsed: Duration,
+    decode_elapsed: Duration,
+    merge_elapsed: Duration,
+}
+
 struct Cursor {
     file: File,
     header: Header,
     stack: Vec<IntoIter<Entry>>,
     previous_end: u64,
     counts: crate::counting::CountOptions,
+    debug_timing: bool,
+    timing: CursorTiming,
 }
 impl Cursor {
     fn open(path: &Path, counts: crate::counting::CountOptions) -> Result<(Self, Archive)> {
@@ -146,6 +162,8 @@ impl Cursor {
                 stack: vec![root.into_iter()],
                 previous_end: 0,
                 counts,
+                debug_timing: tracing::enabled!(tracing::Level::DEBUG),
+                timing: CursorTiming::default(),
             },
             info,
         ))
@@ -189,8 +207,13 @@ impl Cursor {
                     .leaf_offset
                     .checked_add(entry.offset)
                     .context("leaf offset overflow")?;
+                let t_dir = self.debug_timing.then(Instant::now);
                 let leaf =
                     read_directory_section(&self.file, &self.header, offset, entry.length.into())?;
+                if let Some(t_dir) = t_dir {
+                    self.timing.dir_elapsed += t_dir.elapsed();
+                    self.timing.dir_reads += 1;
+                }
                 self.stack.push(leaf.into_iter());
                 continue;
             }
@@ -218,10 +241,21 @@ impl Cursor {
             .data_offset
             .checked_add(e.offset)
             .context("tile offset overflow")?;
+        let t_io = self.debug_timing.then(Instant::now);
         self.file.seek(SeekFrom::Start(offset))?;
         let mut data = vec![0; e.length as usize];
         self.file.read_exact(&mut data)?;
-        decode_tile_payload_pmtiles(&data, h.tile_compression)
+        if let Some(t_io) = t_io {
+            self.timing.io_elapsed += t_io.elapsed();
+            self.timing.bytes_read += data.len() as u64;
+        }
+        let t_dec = self.debug_timing.then(Instant::now);
+        let payload = decode_tile_payload_pmtiles(&data, h.tile_compression)?;
+        if let Some(t_dec) = t_dec {
+            self.timing.decompress_elapsed += t_dec.elapsed();
+            self.timing.bytes_decoded += payload.len() as u64;
+        }
+        Ok(payload)
     }
     fn add_layers(
         &mut self,
@@ -232,8 +266,14 @@ impl Cursor {
     ) -> Result<()> {
         let payload = self.payload(e)?;
         let h = &self.header;
+        let t_acc = self.debug_timing.then(Instant::now);
         let mut tile = BTreeMap::new();
         accumulate_layers(&mut tile, h.tile_type, payload, n, self.counts)?;
+        if let Some(t_acc) = t_acc {
+            self.timing.decode_elapsed += t_acc.elapsed();
+            self.timing.decoded_entries += 1;
+        }
+        let t_merge = self.debug_timing.then(Instant::now);
         for (name, stats) in tile {
             let l = map.entry(name).or_default();
             if self.counts.parts {
@@ -254,6 +294,9 @@ impl Cursor {
                 l.vertices_b += stats.vertex_count;
             }
         }
+        if let Some(t_merge) = t_merge {
+            self.timing.merge_elapsed += t_merge.elapsed();
+        }
         Ok(())
     }
 }
@@ -264,6 +307,8 @@ fn xyz(id: u64) -> String {
 }
 
 fn compare(args: &CompareArgs) -> Result<Report> {
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = Instant::now();
     let selection = selection(args)?;
     let (mut left, a) =
         Cursor::open(&args.a, args.counts).with_context(|| format!("open {}", args.a.display()))?;
@@ -355,6 +400,28 @@ fn compare(args: &CompareArgs) -> Result<Report> {
             delta_bytes: i64::from(y) - i64::from(x),
         })
         .collect();
+    if debug_timing {
+        for (side, cursor) in [("A", &left), ("B", &right)] {
+            let t = &cursor.timing;
+            tracing::debug!(
+                side,
+                dir_reads = t.dir_reads,
+                dir_ms = t.dir_elapsed.as_secs_f64() * 1000.0,
+                decoded_entries = t.decoded_entries,
+                bytes_read = t.bytes_read,
+                bytes_decoded = t.bytes_decoded,
+                io_ms = t.io_elapsed.as_secs_f64() * 1000.0,
+                decompress_ms = t.decompress_elapsed.as_secs_f64() * 1000.0,
+                decode_accum_ms = t.decode_elapsed.as_secs_f64() * 1000.0,
+                merge_ms = t.merge_elapsed.as_secs_f64() * 1000.0,
+                "compare cursor timing"
+            );
+        }
+        tracing::debug!(
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "compare total timing"
+        );
+    }
     Ok(report)
 }
 

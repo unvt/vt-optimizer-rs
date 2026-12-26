@@ -97,6 +97,8 @@ pub fn run(args: Args) -> Result<()> {
         target,
         weights: vec![],
     };
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = std::time::Instant::now();
     for (side, path) in std::iter::once(&args.a).chain(args.b.as_ref()).enumerate() {
         scan.side = side;
         let (mut cursor, _) = Cursor::open(path, Default::default())?;
@@ -104,6 +106,8 @@ pub fn run(args: Args) -> Result<()> {
             matches!(cursor.header.tile_type, 0 | 1 | 6),
             "expected MVT or MLT"
         );
+        let mut decode_elapsed = std::time::Duration::ZERO;
+        let mut decoded_entries = 0u64;
         while let Some((ids, e)) = cursor.next_entry(&range)? {
             scan.weights.clear();
             let mut id = ids.start;
@@ -114,9 +118,35 @@ pub fn run(args: Args) -> Result<()> {
                 id = end;
             }
             let payload = cursor.payload(&e)?;
+            let t_dec = debug_timing.then(std::time::Instant::now);
             scan.decode(cursor.header.tile_type, payload)
                 .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
+            if let Some(t_dec) = t_dec {
+                decode_elapsed += t_dec.elapsed();
+                decoded_entries += 1;
+            }
         }
+        if debug_timing {
+            let t = &cursor.timing;
+            tracing::debug!(
+                side = if side == 0 { "A" } else { "B" },
+                dir_reads = t.dir_reads,
+                dir_ms = t.dir_elapsed.as_secs_f64() * 1000.0,
+                decoded_entries,
+                bytes_read = t.bytes_read,
+                bytes_decoded = t.bytes_decoded,
+                io_ms = t.io_elapsed.as_secs_f64() * 1000.0,
+                decompress_ms = t.decompress_elapsed.as_secs_f64() * 1000.0,
+                decode_accum_ms = decode_elapsed.as_secs_f64() * 1000.0,
+                "layer-stats cursor timing"
+            );
+        }
+    }
+    if debug_timing {
+        tracing::debug!(
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "layer-stats total timing"
+        );
     }
     scan.print()
 }

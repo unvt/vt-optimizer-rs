@@ -749,6 +749,10 @@ fn run_inspect(mut args: vt_optimizer::cli::InspectArgs) -> Result<()> {
 }
 
 fn run_optimize(args: vt_optimizer::cli::OptimizeArgs) -> Result<()> {
+    anyhow::ensure!(
+        !args.resume && args.checkpoint.is_none(),
+        "checkpoint and resume are not supported yet. Remove --checkpoint and --resume to start a new optimization."
+    );
     let report_format = args.report_format;
     let emit_logs = report_format == ReportFormat::Text;
     let decision = plan_optimize(

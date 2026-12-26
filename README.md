@@ -191,6 +191,10 @@ Dump JSON contains two feature arrays in input order.
 
 ### Optimize
 
+Checkpointing is not available yet. Passing `--checkpoint` or `--resume`
+returns an error before any files are opened. Earlier versions silently
+started a new optimization.
+
 For MLT input, `optimize` writes MLT back to PMTiles v3. The default
 `layer+filter` mode evaluates style visibility and feature filters at each
 zoom. Intact layers keep their original encoded bytes. Only layers with

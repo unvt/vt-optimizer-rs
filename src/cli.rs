@@ -214,9 +214,11 @@ pub struct OptimizeArgs {
     pub drop_empty_tiles: bool,
 
     #[arg(long)]
+    /// Reserved. Checkpointing is unavailable and this option returns an error.
     pub checkpoint: Option<PathBuf>,
 
     #[arg(long, default_value_t = false)]
+    /// Reserved. Resuming is unavailable and this option returns an error.
     pub resume: bool,
 }
 

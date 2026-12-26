@@ -160,8 +160,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 * `--read-cache-mb <mb>`: 読み取り側 SQLite cache サイズ（MB）
 * `--write-cache-mb <mb>`: 書き込み側 SQLite cache サイズ（MB）
 * `--drop-empty-tiles`: optimize 後に空タイルを出力しない（サイズ削減優先）
-* `--checkpoint <path>`: sidecar 状態ファイル（JSON/SQLite）
-* `--resume`: checkpoint があれば再開
+* `--checkpoint <path>` と `--resume` は未対応。指定した場合は入出力を開く前にエラー終了する。第7章の再開仕様は将来の設計。
 * `--log <level>`: `error|warn|info|debug|trace`
 * `--report-format <text|json|ndjson>`: レポート出力形式（stdout）
 

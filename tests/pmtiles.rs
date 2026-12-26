@@ -502,6 +502,16 @@ fn mlt_archive(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn copy_does_not_put_mlt_in_mbtiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("mlt.pmtiles");
+    let output = dir.path().join("out.mbtiles");
+    mlt_archive(&input, &[1, 2, 3]);
+    let err = pmtiles_to_mbtiles(&input, &output).unwrap_err();
+    assert!(err.to_string().contains("MLT"));
+    assert!(!output.exists());
+}
+#[test]
 fn inspect_mlt_layers_and_filtered_tile() {
     // Tag 01, layer "poi", one point (1,2) with unsigned rank=7.
     let mut tile = vec![

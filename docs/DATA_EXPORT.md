@@ -8,6 +8,9 @@ vt-optimizer-rs is a CLI that reads vector-tile archives and writes optimized or
 
 ## Supported input/output formats
 
+MLT stays in PMTiles. `copy` rejects an MLT archive before creating an
+MBTiles output because it does not transcode MLT to MVT.
+
 - MBTiles (input/output)
 - PMTiles (input/output)
 

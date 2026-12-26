@@ -249,6 +249,10 @@ vt-optimizer optimize /path/to/tiles.pmtiles \
 
 ### Copy
 
+When converting between MBTiles and PMTiles, `copy` flips the vertical coordinate
+between TMS and XYZ. Regenerate conversions made with v0.7.0 or earlier
+from the original archive to correct north–south placement.
+
 ```bash
 vt-optimizer copy /path/to/tiles.mbtiles --output /path/to/tiles.copy.mbtiles
 ```

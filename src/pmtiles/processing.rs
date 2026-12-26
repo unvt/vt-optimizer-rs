@@ -1813,7 +1813,12 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     while let Some(row) = rows.next().context("read tile row")? {
         let z: u8 = row.get::<_, u8>(0)?;
         let x: u32 = row.get::<_, u32>(1)?;
-        let y: u32 = row.get::<_, u32>(2)?;
+        let tms_row: u32 = row.get(2)?;
+        anyhow::ensure!(
+            z <= 31 && x < 1u32 << z && tms_row < 1u32 << z,
+            "invalid MBTiles coordinate {z}/{x}/{tms_row}"
+        );
+        let y = (1u32 << z) - 1 - tms_row;
         let data: Vec<u8> = row.get::<_, Vec<u8>>(3)?;
         min_zoom = min_zoom.min(z);
         max_zoom = max_zoom.max(z);
@@ -1912,9 +1917,10 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
         file.read_exact(&mut data).context("read tile data")?;
         for tile_id in ids {
             let (z, x, y) = tile_id_to_xyz(tile_id);
+            let tms_row = (1u32 << z) - 1 - y;
             tx.execute(
                 "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                (z as i64, x as i64, y as i64, data.as_slice()),
+                (z as i64, x as i64, tms_row as i64, data.as_slice()),
             )
             .context("insert tile")?;
         }

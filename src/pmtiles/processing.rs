@@ -1468,6 +1468,7 @@ pub fn prune_pmtiles_with_options(
 ) -> Result<PruneStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
@@ -1624,6 +1625,7 @@ pub fn simplify_pmtiles_tile(
 ) -> Result<crate::mbtiles::SimplifyStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
@@ -1721,6 +1723,7 @@ pub fn simplify_pmtiles_tile(
 pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_mbtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
@@ -1799,6 +1802,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
 pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_pmtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;

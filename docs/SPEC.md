@@ -77,6 +77,8 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ## 3. 入出力フォーマット
 
+`copy`、`optimize`、`simplify` は入出力が同一ファイルの場合、書き込み前にエラーを返す。別名のハードリンクとシンボリックリンクも対象とする。
+
 ### 3.1 MBTiles
 
 * SQLite コンテナで、`tiles(zoom_level, tile_column, tile_row, tile_data)` を基本形（vt-optimizer 準拠）。

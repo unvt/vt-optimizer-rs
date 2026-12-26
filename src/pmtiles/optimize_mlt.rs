@@ -13,15 +13,6 @@ use std::{
     path::Path,
 };
 
-// PMTiles v3 uses 1=none, 2=gzip and 3=brotli. The existing encoder uses 0-based IDs.
-pub(super) fn compress(bytes: &[u8], code: u8) -> Result<Vec<u8>> {
-    match code {
-        0 | 1 => Ok(bytes.to_vec()),
-        2 | 3 => encode_internal_bytes(bytes, code - 1),
-        _ => anyhow::bail!("unsupported MLT PMTiles compression: {code}"),
-    }
-}
-
 fn metadata(
     mut file: &File,
     h: &Header,
@@ -51,12 +42,13 @@ fn metadata(
         }
     }
     map.remove("tilestats");
-    compress(&serde_json::to_vec(&json)?, h.internal_compression)
+    encode_internal_bytes(&serde_json::to_vec(&json)?, h.internal_compression)
 }
 
 fn directories(entries: &[Entry], compression: u8) -> Result<(Vec<u8>, Vec<u8>)> {
     const MAX_ROOT: usize = 16384 - HEADER_SIZE;
-    let encode = |entries: &[Entry]| compress(&encode_directory(entries)?, compression);
+    let encode =
+        |entries: &[Entry]| encode_internal_bytes(&encode_directory(entries)?, compression);
     if entries.len() <= 4096 {
         let root = encode(entries)?;
         if root.len() <= MAX_ROOT {
@@ -154,7 +146,7 @@ pub(super) fn write(
             let encoded = if optimized == payload {
                 bytes.clone()
             } else {
-                compress(&optimized, h.tile_compression)?
+                encode_internal_bytes(&optimized, h.tile_compression)?
             };
             if let Some(last) = entries.last_mut()
                 && last.tile_id + u64::from(last.run_length) == id

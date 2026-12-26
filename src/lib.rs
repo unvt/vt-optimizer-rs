@@ -1,3 +1,4 @@
+mod archive_output;
 pub mod cli;
 pub mod compare;
 pub mod counting;

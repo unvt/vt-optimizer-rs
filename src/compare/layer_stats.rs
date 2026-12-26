@@ -98,69 +98,84 @@ fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>)
     }
 }
 
-fn flush_batch(
-    batch: &mut Vec<(Vec<u8>, Vec<(u8, u64)>, u64)>,
+struct BatchItem {
+    raw: Vec<u8>,
+    weights: Vec<(u8, u64)>,
+    first_id: u64,
+}
+
+struct BatchContext<'a> {
     tile_type: u8,
     tile_compression: u8,
-    args: &Args,
-    key_set: &HashSet<&str>,
+    args: &'a Args,
+    key_set: &'a HashSet<&'a str>,
     side: usize,
-    dst: &mut BTreeMap<String, Layer>,
     debug_timing: bool,
-) -> Result<(u64, u64, std::time::Duration, std::time::Duration)> {
+}
+
+struct DecodedBatchTile {
+    layers: BTreeMap<String, Layer>,
+    decoded_len: u64,
+    decompress: std::time::Duration,
+    decode: std::time::Duration,
+}
+
+#[derive(Default)]
+struct BatchTiming {
+    bytes_decoded: u64,
+    decoded_entries: u64,
+    decompress: std::time::Duration,
+    decode: std::time::Duration,
+}
+
+fn flush_batch(
+    batch: &mut Vec<BatchItem>,
+    ctx: &BatchContext<'_>,
+    dst: &mut BTreeMap<String, Layer>,
+) -> Result<BatchTiming> {
     if batch.is_empty() {
-        return Ok((0, 0, std::time::Duration::ZERO, std::time::Duration::ZERO));
+        return Ok(BatchTiming::default());
     }
     let items = std::mem::take(batch);
-    let results: Result<
-        Vec<(
-            BTreeMap<String, Layer>,
-            u64,
-            std::time::Duration,
-            std::time::Duration,
-        )>,
-    > = items
+    let results: Result<Vec<DecodedBatchTile>> = items
         .into_par_iter()
-        .map(|(raw, weights, first_id)| {
-            let t_dec = debug_timing.then(std::time::Instant::now);
-            let payload = decode_tile_payload_pmtiles(&raw, tile_compression)
-                .with_context(|| format!("tile {}", xyz(first_id)))?;
-            let dec_dur = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        .map(|item| {
+            let t_dec = ctx.debug_timing.then(std::time::Instant::now);
+            let payload = decode_tile_payload_pmtiles(&item.raw, ctx.tile_compression)
+                .with_context(|| format!("tile {}", xyz(item.first_id)))?;
+            let decompress = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             let decoded_len = payload.len() as u64;
             let mut local = Scan {
-                args,
+                args: ctx.args,
                 key_buf: String::new(),
-                side,
+                side: ctx.side,
                 layers: BTreeMap::new(),
                 dump: Default::default(),
                 target: None,
-                weights,
+                weights: item.weights,
             };
-            let t_acc = debug_timing.then(std::time::Instant::now);
+            let t_acc = ctx.debug_timing.then(std::time::Instant::now);
             local
-                .decode(tile_type, payload, key_set)
-                .with_context(|| format!("tile {}", xyz(first_id)))?;
-            let acc_dur = t_acc.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-            Ok((local.layers, decoded_len, dec_dur, acc_dur))
+                .decode(ctx.tile_type, payload, ctx.key_set)
+                .with_context(|| format!("tile {}", xyz(item.first_id)))?;
+            let decode = t_acc.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            Ok(DecodedBatchTile {
+                layers: local.layers,
+                decoded_len,
+                decompress,
+                decode,
+            })
         })
         .collect();
-    let mut bytes_decoded = 0u64;
-    let mut decoded_entries = 0u64;
-    let mut decompress_elapsed = std::time::Duration::ZERO;
-    let mut decode_elapsed = std::time::Duration::ZERO;
-    for (layers, decoded_len, dec_dur, acc_dur) in results? {
-        bytes_decoded += decoded_len;
-        decoded_entries += 1;
-        decompress_elapsed += dec_dur;
-        decode_elapsed += acc_dur;
-        merge_layers(dst, layers);
+    let mut timing = BatchTiming::default();
+    for tile in results? {
+        timing.bytes_decoded += tile.decoded_len;
+        timing.decoded_entries += 1;
+        timing.decompress += tile.decompress;
+        timing.decode += tile.decode;
+        merge_layers(dst, tile.layers);
     }
-    Ok((
-        bytes_decoded,
-        decoded_entries,
-        decompress_elapsed,
-        decode_elapsed,
-    ))
+    Ok(timing)
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -221,7 +236,15 @@ pub fn run(args: Args) -> Result<()> {
                 }
             }
         } else {
-            let mut batch: Vec<(Vec<u8>, Vec<(u8, u64)>, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
+            let ctx = BatchContext {
+                tile_type: cursor.header.tile_type,
+                tile_compression: cursor.header.tile_compression,
+                args: &args,
+                key_set: &key_set,
+                side,
+                debug_timing,
+            };
+            let mut batch: Vec<BatchItem> = Vec::with_capacity(PAR_BATCH_SIZE);
             while let Some((ids, e)) = cursor.next_entry(&range)? {
                 let mut weights = Vec::new();
                 let mut id = ids.start;
@@ -232,38 +255,24 @@ pub fn run(args: Args) -> Result<()> {
                     id = end;
                 }
                 let raw = cursor.raw_tile(&e)?;
-                batch.push((raw, weights, ids.start));
+                batch.push(BatchItem {
+                    raw,
+                    weights,
+                    first_id: ids.start,
+                });
                 if batch.len() >= PAR_BATCH_SIZE {
-                    let (bd, de, dec_d, acc_d) = flush_batch(
-                        &mut batch,
-                        cursor.header.tile_type,
-                        cursor.header.tile_compression,
-                        &args,
-                        &key_set,
-                        side,
-                        &mut scan.layers,
-                        debug_timing,
-                    )?;
-                    cursor.timing.bytes_decoded += bd;
-                    cursor.timing.decompress_elapsed += dec_d;
-                    decoded_entries += de;
-                    decode_elapsed += acc_d;
+                    let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+                    cursor.timing.bytes_decoded += bt.bytes_decoded;
+                    cursor.timing.decompress_elapsed += bt.decompress;
+                    decoded_entries += bt.decoded_entries;
+                    decode_elapsed += bt.decode;
                 }
             }
-            let (bd, de, dec_d, acc_d) = flush_batch(
-                &mut batch,
-                cursor.header.tile_type,
-                cursor.header.tile_compression,
-                &args,
-                &key_set,
-                side,
-                &mut scan.layers,
-                debug_timing,
-            )?;
-            cursor.timing.bytes_decoded += bd;
-            cursor.timing.decompress_elapsed += dec_d;
-            decoded_entries += de;
-            decode_elapsed += acc_d;
+            let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+            cursor.timing.bytes_decoded += bt.bytes_decoded;
+            cursor.timing.decompress_elapsed += bt.decompress;
+            decoded_entries += bt.decoded_entries;
+            decode_elapsed += bt.decode;
         }
         if debug_timing {
             let t = &cursor.timing;

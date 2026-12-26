@@ -294,32 +294,43 @@ impl Cursor {
         let tile_compression = self.header.tile_compression;
         let counts = self.counts;
         let debug_timing = self.debug_timing;
-        let results: Result<Vec<(BTreeMap<String, LayerAccum>, u64, Duration, Duration)>> = items
+        struct DecodedTile {
+            layers: BTreeMap<String, LayerAccum>,
+            decoded_len: u64,
+            decompress: Duration,
+            decode: Duration,
+        }
+        let results: Result<Vec<DecodedTile>> = items
             .into_par_iter()
             .map(|(data, n, label)| {
                 let t_dec = debug_timing.then(Instant::now);
                 let payload = decode_tile_payload_pmtiles(&data, tile_compression)
                     .with_context(|| format!("decode tile {label}"))?;
-                let dec_dur = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
+                let decompress = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
                 let decoded_len = payload.len() as u64;
-                let mut tile = BTreeMap::new();
+                let mut layers = BTreeMap::new();
                 let t_acc = debug_timing.then(Instant::now);
-                accumulate_layers_with_options(&mut tile, tile_type, payload, n, counts, false)
+                accumulate_layers_with_options(&mut layers, tile_type, payload, n, counts, false)
                     .with_context(|| format!("decode tile {label}"))?;
-                let acc_dur = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
-                Ok((tile, decoded_len, dec_dur, acc_dur))
+                let decode = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
+                Ok(DecodedTile {
+                    layers,
+                    decoded_len,
+                    decompress,
+                    decode,
+                })
             })
             .collect();
         let results = results?;
         let t_merge = debug_timing.then(Instant::now);
-        for (tile, decoded_len, dec_dur, acc_dur) in results {
+        for tile in results {
             if debug_timing {
-                self.timing.bytes_decoded += decoded_len;
-                self.timing.decompress_elapsed += dec_dur;
-                self.timing.decode_elapsed += acc_dur;
+                self.timing.bytes_decoded += tile.decoded_len;
+                self.timing.decompress_elapsed += tile.decompress;
+                self.timing.decode_elapsed += tile.decode;
                 self.timing.decoded_entries += 1;
             }
-            for (name, stats) in tile {
+            for (name, stats) in tile.layers {
                 let l = map.entry(name).or_default();
                 if counts.parts {
                     let a = l.parts_a.get_or_insert(0);

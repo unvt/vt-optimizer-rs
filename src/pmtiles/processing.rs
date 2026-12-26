@@ -1647,7 +1647,8 @@ pub fn prune_pmtiles_with_options(
         header.tile_type,
     );
 
-    let mut file = File::create(output)
+    let staged = crate::archive_output::stage(output)?;
+    let mut file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header).context("write header")?;
     file.seek(SeekFrom::Start(header.root_offset))
@@ -1664,6 +1665,8 @@ pub fn prune_pmtiles_with_options(
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;
 
+    drop(file);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(stats)
 }
 
@@ -1770,7 +1773,8 @@ pub fn simplify_pmtiles_tile(
         header.tile_type,
     );
 
-    let file = File::create(output)
+    let staged = crate::archive_output::stage(output)?;
+    let file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header)?;
 
@@ -1790,6 +1794,8 @@ pub fn simplify_pmtiles_tile(
         .context("seek data")?;
     file.write_all(&tile_data).context("write data")?;
 
+    drop(file);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(stats)
 }
 
@@ -1861,7 +1867,8 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     header.internal_compression = 0;
 
     let metadata = super::copy_metadata::from_mbtiles(&conn, &mut header)?;
-    let file = File::create(output)
+    let staged = crate::archive_output::stage(output)?;
+    let file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header)?;
 
@@ -1875,6 +1882,8 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;
 
+    drop(file);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(())
 }
 
@@ -1894,7 +1903,8 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let root = read_directory_section(&file, &header, header.root_offset, header.root_length)?;
     let mut directory = DirectoryCursor::new(root);
 
-    let mut output_conn = Connection::open(output)
+    let staged = crate::archive_output::stage(output)?;
+    let mut output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
     output_conn
         .execute_batch(
@@ -1934,5 +1944,6 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     }
 
     tx.commit().context("commit output")?;
+    crate::archive_output::publish_mb(output_conn, staged, output)?;
     Ok(())
 }

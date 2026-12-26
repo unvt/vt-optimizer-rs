@@ -188,7 +188,6 @@ pub(super) fn write_archive(
     entries: &[Entry],
     mut data: impl Read,
 ) -> Result<()> {
-    let dir = output.parent().unwrap_or(Path::new("."));
     if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
         h.min_zoom = tile_id_to_xyz(first.tile_id).0;
         h.max_zoom = tile_id_to_xyz(last.tile_id + u64::from(last.run_length) - 1).0;
@@ -208,13 +207,15 @@ pub(super) fn write_archive(
     h.n_tile_entries = entries.len() as u64;
     h.n_tile_contents = h.n_tile_entries;
     h.clustered = 1;
-    let mut out = tempfile::NamedTempFile::new_in(dir)?;
-    write_header(out.as_file(), &h)?;
+    let staged = crate::archive_output::stage(output)?;
+    let mut out = File::create(&staged)?;
+    write_header(&out, &h)?;
     out.write_all(&root)?;
     out.write_all(&metadata)?;
     out.write_all(&leaves)?;
     std::io::copy(&mut data, &mut out)?;
-    out.persist(output)?;
+    drop(out);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(())
 }
 

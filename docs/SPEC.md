@@ -238,6 +238,10 @@ style 解釈はユーザーが選べる：
 
 ---
 
+#### PMTiles から MBTiles への copy
+
+ルートとリーフをタイル ID 順に走査する。`run_length = 0` はリーフへの参照として処理し、タイル行を生成しない。正の長さの区間は本体を一度読み、区間内の各座標に同じバイト列を 1 行ずつ格納する。リーフ領域外を指す参照はエラーとする。
+
 ### 4.7 compare
 
 `vt-optimizer compare a.pmtiles b.pmtiles` で A を基準に B との差（B − A）を表示する。

@@ -859,3 +859,92 @@ fn simplify_mlt_filters_layers_and_preserves_coordinates_ids_and_properties() {
         &Geometry::LineString(LineString::from(vec![(-4, 1), (8, 1)]))
     );
 }
+
+#[test]
+fn copy_expands_runs_in_root_and_leaf_directories() {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let data = create_layer_tile();
+    let entries = encode_directory(&[Entry {
+        tile_id: 1,
+        run_length: 2,
+        offset: 0,
+        length: data.len() as u32,
+    }])
+    .unwrap();
+    for leaf in [false, true] {
+        let input = dir.path().join(format!("{leaf}.pmtiles"));
+        let output = input.with_extension("mbtiles");
+        let (root, leaves) = if leaf {
+            (
+                encode_directory(&[Entry {
+                    tile_id: 1,
+                    run_length: 0,
+                    offset: 0,
+                    length: entries.len() as u32,
+                }])
+                .unwrap(),
+                entries.as_slice(),
+            )
+        } else {
+            (entries.clone(), &[][..])
+        };
+        let mut header = build_header(root.len() as u64, data.len() as u64, 1, 1, 1);
+        header.tile_type = 1;
+        header.n_addressed_tiles = 2;
+        header.leaf_offset = header.data_offset;
+        header.leaf_length = leaves.len() as u64;
+        header.data_offset += header.leaf_length;
+        let mut f = File::create(&input).unwrap();
+        write_header(&f, &header).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(leaves).unwrap();
+        f.write_all(&data).unwrap();
+        drop(f);
+        pmtiles_to_mbtiles(&input, &output).unwrap();
+        let db = rusqlite::Connection::open(output).unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY tile_row",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "leaf={leaf}");
+        assert_eq!(rows, vec![(1, 0, 0, data.clone()), (1, 0, 1, data.clone())]);
+    }
+}
+
+#[test]
+fn copy_rejects_leaf_pointer_outside_leaf_section() {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad.pmtiles");
+    let root = encode_directory(&[Entry {
+        tile_id: 0,
+        run_length: 0,
+        offset: 0,
+        length: 1,
+    }])
+    .unwrap();
+    let mut header = build_header(root.len() as u64, 1, 1, 0, 0);
+    header.leaf_offset = header.data_offset;
+    // The byte belongs to tile data, not to the empty leaf section.
+    let mut f = File::create(&input).unwrap();
+    write_header(&f, &header).unwrap();
+    f.write_all(&root).unwrap();
+    f.write_all(&[0]).unwrap();
+    drop(f);
+    let err = pmtiles_to_mbtiles(&input, &input.with_extension("mbtiles")).unwrap_err();
+    assert!(err.to_string().contains("outside section"));
+}

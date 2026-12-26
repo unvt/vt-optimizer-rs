@@ -8,6 +8,9 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+- Preserve all tile runs when copying PMTiles with leaf directories to MBTiles. Earlier versions could write a single incorrect row per leaf. Regenerate affected copies from the original PMTiles archive.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

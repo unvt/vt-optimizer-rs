@@ -35,3 +35,11 @@ vt-optimizer-rs does not generate or collect personal data. Input datasets may c
 - Metadata is preserved where possible (see README Notes).
 - Output tiles remain in open formats suitable for downstream tooling.
 - Reproducibility depends on the input dataset and CLI options used.
+
+## Metadata during conversion
+
+When copying between MBTiles and PMTiles, the converter maps MBTiles text
+fields such as `name` to JSON strings and expands the MBTiles `json` row
+into the PMTiles metadata object. On export, structured values such as
+`vector_layers` and `tilestats` go into the MBTiles `json` row. A known
+PMTiles tile type determines the MBTiles `format` field.

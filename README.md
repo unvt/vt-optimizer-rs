@@ -57,6 +57,12 @@ This project ships a `vt-optimizer` CLI. It supports both the modern subcommands
 
 If you want vt-optimizer-style usage, see the Legacy section first.
 
+### Verify
+
+Run `vt-optimizer verify archive.pmtiles` or `vt-optimizer verify archive.mbtiles`
+to check the archive structure read-only. Errors return a nonzero exit status.
+This check does not decode tile payloads.
+
 ### Inspect
 
 PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)

@@ -59,6 +59,7 @@ pub enum Command {
     Optimize(OptimizeArgs),
     Simplify(SimplifyArgs),
     Copy(CopyArgs),
+    /// Check archive structure without decoding payloads.
     Verify(VerifyArgs),
 }
 

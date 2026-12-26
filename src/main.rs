@@ -124,7 +124,9 @@ fn main() -> Result<()> {
             println!("copy: input={}", args.input.display());
         }
         Some(Command::Verify(args)) => {
-            println!("verify: input={}", args.input.display());
+            let tiles = vt_optimizer::verify::verify(&args.input)
+                .with_context(|| format!("verify {}", args.input.display()))?;
+            println!("structure OK: {tiles} tiles (payloads unchecked)");
         }
         None => {
             let Some(input) = cli.mbtiles.as_ref() else {

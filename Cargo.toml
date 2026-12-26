@@ -1,12 +1,11 @@
 [package]
 name = "vt-optimizer-rs"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A fast CLI to inspect and optimize MBTiles/PMTiles vector tiles."
-homepage = "https://github.com/yuiseki/vt-optimizer-rs"
-repository = "https://github.com/yuiseki/vt-optimizer-rs"
+repository = "https://github.com/unvt/vt-optimizer-rs"
 readme = "README.md"
 keywords = ["vt-optimizer", "vector-tiles", "mbtiles", "pmtiles", "geospatial", "cli", "optimizer"]
 categories = ["command-line-utilities"]

@@ -8,8 +8,15 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
 ### Added
 - Group MVT and MLT features by layer, zoom and property value with `layer-stats`. Compare counts, parts, line lengths or polygon areas and dump individual tile layers.
+- Use `--log debug` to see timing details for `inspect`, `compare` and `layer-stats`.
+
+### Changed
+- Speed up PMTiles inspection by aggregating directory entries across tile runs at each zoom.
+- Process batches of tiles in parallel when decoding layers in `inspect`, `compare` and `layer-stats`.
 
 ## [0.6.0] - 2026-12-20
 

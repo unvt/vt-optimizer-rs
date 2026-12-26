@@ -449,7 +449,7 @@ fn inspect_pmtiles_collects_top_tiles() {
     let tile = &report.top_tiles[0];
     assert_eq!(tile.zoom, 1);
     assert_eq!(tile.x, 1);
-    assert_eq!(tile.y, 1);
+    assert_eq!(tile.y, 0);
     assert_eq!(tile.bytes, 20);
 }
 

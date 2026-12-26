@@ -196,6 +196,8 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 
 ### 4.5 optimize
 
+MVT の PMTiles でも `--drop-empty-tiles` を指定した場合は地物が残らなかった座標を省き、残った座標からヘッダーのズーム範囲を求める。全件削除時は最小・最大ともに 0 とする。
+
 MLT の場合、入力と同じタイル形式・圧縮方式（非圧縮、gzip、Brotli）で PMTiles に書き出す。
 
 * `layer` と `vt-compat` はレイヤーの可視性を、既定の `layer+filter` は地物のフィルターも評価する。判定不能時は `--unknown-filter keep|drop` に従う。

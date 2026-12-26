@@ -1590,8 +1590,6 @@ pub fn prune_pmtiles_with_options(
             for idx in 0..run {
                 let tile_id = entry.tile_id + idx as u64;
                 let (z, _x, _y) = tile_id_to_xyz(tile_id);
-                min_zoom = min_zoom.min(z);
-                max_zoom = max_zoom.max(z);
                 let encoded = prune_tile_layers(
                     &payload,
                     z,
@@ -1601,6 +1599,11 @@ pub fn prune_pmtiles_with_options(
                     keep_unknown_filters,
                     &mut stats,
                 )?;
+                if drop_empty_tiles && encoded.empty {
+                    continue;
+                }
+                min_zoom = min_zoom.min(z);
+                max_zoom = max_zoom.max(z);
                 let tile_data =
                     encode_tile_payload_pmtiles(&encoded.bytes, header.tile_compression)?;
                 tiles.push((tile_id, tile_data));

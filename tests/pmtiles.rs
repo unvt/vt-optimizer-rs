@@ -288,6 +288,42 @@ fn prune_pmtiles_removes_unlisted_layers() {
 }
 
 #[test]
+fn optimize_mvt_drops_empty_coordinates_only_when_requested() {
+    use vt_optimizer::pmtiles::{prune_pmtiles_with_options, read_header};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("in.mbtiles");
+    let pm = dir.path().join("in.pmtiles");
+    create_layer_mbtiles(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO tiles SELECT 1,0,0,tile_data FROM tiles", [])
+        .unwrap();
+    mbtiles_to_pmtiles(&db, &pm).unwrap();
+    for (min_zoom, drop_empty, expected) in [
+        (1, false, (2, 0, 1)),
+        (1, true, (1, 1, 1)),
+        (2, true, (0, 0, 0)),
+    ] {
+        let path = dir.path().join("style.json");
+        fs::write(&path,serde_json::json!({"version":8,"sources":{"osm":{"type":"vector"}},"layers":[{"id":"roads","type":"line","source":"osm","source-layer":"roads","minzoom":min_zoom}]}).to_string()).unwrap();
+        let out = dir
+            .path()
+            .join(format!("out-{min_zoom}-{drop_empty}.pmtiles"));
+        prune_pmtiles_with_options(
+            &pm,
+            &out,
+            &read_style(&path).unwrap(),
+            false,
+            true,
+            drop_empty,
+        )
+        .unwrap();
+        let h = read_header(&File::open(out).unwrap()).unwrap();
+        assert_eq!((h.n_addressed_tiles, h.min_zoom, h.max_zoom), expected);
+    }
+}
+
+#[test]
 fn prune_pmtiles_preserves_tile_compression() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input_mbtiles = dir.path().join("input.mbtiles");

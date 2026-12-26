@@ -57,6 +57,13 @@ This project ships a `vt-optimizer` CLI. It supports both the modern subcommands
 
 If you want vt-optimizer-style usage, see the Legacy section first.
 
+### Verify
+
+Run `vt-optimizer verify archive.pmtiles` or `vt-optimizer verify archive.mbtiles`
+to check the archive structure read-only. Errors return a nonzero exit status.
+Add `--deep` to decode MVT or MLT payloads and report failing XYZ coordinates.
+A shared PMTiles run is decoded once. The default checks structure only.
+
 ### Inspect
 
 PMTiles v3 archives with MapLibre Tiles (MLT, tile type 6, layer tag 0x01)
@@ -184,6 +191,10 @@ Dump JSON contains two feature arrays in input order.
 
 ### Optimize
 
+Checkpointing is not available yet. Passing `--checkpoint` or `--resume`
+returns an error before any files are opened. Earlier versions silently
+started a new optimization.
+
 For MLT input, `optimize` writes MLT back to PMTiles v3. The default
 `layer+filter` mode evaluates style visibility and feature filters at each
 zoom. Intact layers keep their original encoded bytes. Only layers with
@@ -241,6 +252,10 @@ vt-optimizer optimize /path/to/tiles.pmtiles \
 ```
 
 ### Copy
+
+When converting between MBTiles and PMTiles, `copy` flips the vertical coordinate
+between TMS and XYZ. Regenerate conversions made with v0.7.0 or earlier
+from the original archive to correct north–south placement.
 
 ```bash
 vt-optimizer copy /path/to/tiles.mbtiles --output /path/to/tiles.copy.mbtiles

@@ -138,3 +138,14 @@ pub fn resolve_output_path(
         .map(PathBuf::from)
         .unwrap_or_else(|| default_output_path_pruned(input_path, output_format))
 }
+
+/// Check file identity before opening a writer, including links and path aliases.
+pub(crate) fn ensure_distinct_output(input: &Path, output: &Path) -> Result<()> {
+    if input == output || (output.try_exists()? && same_file::is_same_file(input, output)?) {
+        bail!(
+            "input and output refer to the same file: {}",
+            output.display()
+        );
+    }
+    Ok(())
+}

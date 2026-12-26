@@ -1,8 +1,8 @@
 use crate::counting::CountOptions;
 use crate::mbtiles::{
     HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
-    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, encode_tile_payload,
-    prune_tile_layers, simplify_tile_payload,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram,
+    prune_recording_layers, simplify_tile_payload,
 };
 use crate::pmtiles::{
     LayerAccum, StatAccum,
@@ -242,15 +242,15 @@ pub fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<
 
 pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Vec<u8>> {
     match internal_compression {
-        0 => Ok(data.to_vec()),
-        1 => {
+        0 | 1 => Ok(data.to_vec()),
+        2 => {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder
                 .write_all(data)
                 .context("encode gzip internal data")?;
             encoder.finish().context("finish gzip internal data")
         }
-        2 => {
+        3 => {
             let mut compressed = Vec::new();
             {
                 let mut writer = CompressorWriter::new(&mut compressed, 4096, 5, 22);
@@ -260,7 +260,7 @@ pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Ve
             }
             Ok(compressed)
         }
-        other => anyhow::bail!("unsupported PMTiles internal compression: {other}"),
+        other => anyhow::bail!("unsupported PMTiles compression: {other}"),
     }
 }
 
@@ -289,19 +289,7 @@ pub fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<
 }
 
 pub fn encode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
-    match tile_compression {
-        0 => Ok(data.to_vec()),
-        1 => encode_tile_payload(data, true),
-        2 => {
-            let mut compressed = Vec::new();
-            {
-                let mut writer = CompressorWriter::new(&mut compressed, 4096, 5, 22);
-                writer.write_all(data).context("encode brotli tile data")?;
-            }
-            Ok(compressed)
-        }
-        other => anyhow::bail!("unsupported PMTiles tile compression: {other}"),
-    }
+    encode_internal_bytes(data, tile_compression)
 }
 
 pub fn read_directory_section(
@@ -319,6 +307,81 @@ pub fn read_directory_section(
     file.read_exact(&mut data).context("read directory")?;
     let decoded = decode_internal_bytes(data, header.internal_compression)?;
     decode_directory(&decoded)
+}
+
+fn section_offset(base: u64, size: u64, entry: &Entry) -> Result<u64> {
+    let end = entry
+        .offset
+        .checked_add(u64::from(entry.length))
+        .context("PMTiles entry overflow")?;
+    anyhow::ensure!(end <= size, "PMTiles entry outside section");
+    base.checked_add(entry.offset)
+        .context("PMTiles offset overflow")
+}
+
+pub(crate) fn read_leaf(file: &File, header: &Header, entry: &Entry) -> Result<Vec<Entry>> {
+    anyhow::ensure!(entry.length > 0, "empty PMTiles leaf reference");
+    let offset = section_offset(header.leaf_offset, header.leaf_length, entry)?;
+    read_directory_section(file, header, offset, entry.length.into())
+}
+
+/// Walk the directory tree in tile ID order, yielding only payload runs.
+/// The caller can time leaf reads without counting time spent skipping runs.
+pub(crate) struct DirectoryCursor {
+    stack: Vec<std::vec::IntoIter<Entry>>,
+    previous_end: u64,
+}
+impl DirectoryCursor {
+    pub(crate) fn new(root: Vec<Entry>) -> Self {
+        Self {
+            stack: vec![root.into_iter()],
+            previous_end: 0,
+        }
+    }
+    pub(crate) fn next_entry(
+        &mut self,
+        range: &std::ops::Range<u64>,
+        mut load_leaf: impl FnMut(&Entry) -> Result<Vec<Entry>>,
+    ) -> Result<Option<(std::ops::Range<u64>, Entry)>> {
+        while let Some(entries) = self.stack.last_mut() {
+            let Some(entry) = entries.next() else {
+                self.stack.pop();
+                continue;
+            };
+            anyhow::ensure!(entry.tile_id < zoom_start_id(32), "invalid PMTiles tile ID");
+            if entry.tile_id >= range.end {
+                break;
+            }
+            if entry.run_length == 0 {
+                if entries
+                    .as_slice()
+                    .first()
+                    .is_some_and(|e| e.tile_id <= range.start)
+                {
+                    continue;
+                }
+                anyhow::ensure!(self.stack.len() < 4, "invalid PMTiles directory depth");
+                let leaf = load_leaf(&entry)?;
+                self.stack.push(leaf.into_iter());
+                continue;
+            }
+            let end = entry
+                .tile_id
+                .checked_add(u64::from(entry.run_length))
+                .context("tile range overflow")?;
+            anyhow::ensure!(
+                entry.tile_id >= self.previous_end && end <= zoom_start_id(32),
+                "invalid PMTiles tile range"
+            );
+            self.previous_end = end;
+            let ids = entry.tile_id.max(range.start)..end.min(range.end);
+            if ids.is_empty() {
+                continue;
+            }
+            return Ok(Some((ids, entry)));
+        }
+        Ok(None)
+    }
 }
 
 #[inline]
@@ -1468,6 +1531,7 @@ pub fn prune_pmtiles_with_options(
 ) -> Result<PruneStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
@@ -1484,12 +1548,10 @@ pub fn prune_pmtiles_with_options(
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
 
-    let metadata = read_metadata_section(&file, &header)?;
+    let mut retained = HashSet::new();
     let keep_layers = style.source_layers();
     let mut stats = PruneStats::default();
     let mut tiles: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut min_zoom = u8::MAX;
-    let mut max_zoom = u8::MIN;
 
     let mut stack = vec![root_entries];
     let mut file = file;
@@ -1515,17 +1577,18 @@ pub fn prune_pmtiles_with_options(
             for idx in 0..run {
                 let tile_id = entry.tile_id + idx as u64;
                 let (z, _x, _y) = tile_id_to_xyz(tile_id);
-                min_zoom = min_zoom.min(z);
-                max_zoom = max_zoom.max(z);
-                let encoded = prune_tile_layers(
+                let encoded = prune_recording_layers(
                     &payload,
                     z,
                     style,
                     &keep_layers,
                     apply_filters,
                     keep_unknown_filters,
-                    &mut stats,
+                    (&mut stats, Some(&mut retained)),
                 )?;
+                if drop_empty_tiles && encoded.empty {
+                    continue;
+                }
                 let tile_data =
                     encode_tile_payload_pmtiles(&encoded.bytes, header.tile_compression)?;
                 tiles.push((tile_id, tile_data));
@@ -1548,47 +1611,21 @@ pub fn prune_pmtiles_with_options(
         });
     }
 
-    let dir_bytes = encode_directory(&entries)?;
-    let dir_section = encode_internal_bytes(&dir_bytes, header.internal_compression)?;
-    let metadata_bytes = if metadata.is_empty() {
-        Vec::new()
-    } else {
-        let mut map = serde_json::Map::new();
-        for (key, value) in metadata.into_iter() {
-            map.insert(key, Value::String(value));
-        }
-        let json = Value::Object(map).to_string();
-        encode_internal_bytes(json.as_bytes(), header.internal_compression)?
-    };
-    let header = build_header_with_metadata(
-        dir_section.len() as u64,
-        metadata_bytes.len() as u64,
-        data_section.len() as u64,
-        entries.len() as u64,
-        if min_zoom == u8::MAX { 0 } else { min_zoom },
-        if max_zoom == u8::MIN { 0 } else { max_zoom },
-        header.internal_compression,
-        header.tile_compression,
-        header.tile_type,
-    );
-
-    let mut file = File::create(output)
-        .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
-    write_header(&file, &header).context("write header")?;
-    file.seek(SeekFrom::Start(header.root_offset))
-        .context("seek root directory")?;
-    file.write_all(&dir_section)
-        .context("write root directory")?;
-
-    if header.metadata_length > 0 {
-        file.seek(SeekFrom::Start(header.metadata_offset))
-            .context("seek metadata")?;
-        file.write_all(&metadata_bytes).context("write metadata")?;
+    // Both vector formats derive the metadata and directory from retained content.
+    let mut header = header;
+    if entries.is_empty() {
+        header.min_zoom = 0;
+        header.max_zoom = 0;
+        header.center_zoom = 0;
     }
-    file.seek(SeekFrom::Start(header.data_offset))
-        .context("seek data")?;
-    file.write_all(&data_section).context("write data")?;
-
+    super::optimize_mlt::write_archive(
+        &file,
+        header,
+        output,
+        &retained,
+        &entries,
+        data_section.as_slice(),
+    )?;
     Ok(stats)
 }
 
@@ -1624,6 +1661,7 @@ pub fn simplify_pmtiles_tile(
 ) -> Result<crate::mbtiles::SimplifyStats> {
     ensure_pmtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
@@ -1643,7 +1681,7 @@ pub fn simplify_pmtiles_tile(
         let encoded = if filtered == payload {
             data
         } else {
-            super::optimize_mlt::compress(&filtered, header.tile_compression)?
+            encode_tile_payload_pmtiles(&filtered, header.tile_compression)?
         };
         let entry = Entry {
             tile_id: target_id,
@@ -1695,7 +1733,8 @@ pub fn simplify_pmtiles_tile(
         header.tile_type,
     );
 
-    let file = File::create(output)
+    let staged = crate::archive_output::stage(output)?;
+    let file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header)?;
 
@@ -1715,12 +1754,15 @@ pub fn simplify_pmtiles_tile(
         .context("seek data")?;
     file.write_all(&tile_data).context("write data")?;
 
+    drop(file);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(stats)
 }
 
 pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_mbtiles_path(input)?;
     ensure_pmtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
@@ -1738,7 +1780,12 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     while let Some(row) = rows.next().context("read tile row")? {
         let z: u8 = row.get::<_, u8>(0)?;
         let x: u32 = row.get::<_, u32>(1)?;
-        let y: u32 = row.get::<_, u32>(2)?;
+        let tms_row: u32 = row.get(2)?;
+        anyhow::ensure!(
+            z <= 31 && x < 1u32 << z && tms_row < 1u32 << z,
+            "invalid MBTiles coordinate {z}/{x}/{tms_row}"
+        );
+        let y = (1u32 << z) - 1 - tms_row;
         let data: Vec<u8> = row.get::<_, Vec<u8>>(3)?;
         min_zoom = min_zoom.min(z);
         max_zoom = max_zoom.max(z);
@@ -1771,16 +1818,18 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         if max_zoom == u8::MIN { 0 } else { max_zoom },
     );
 
-    if let Some((_, first_data)) = tiles.first() {
-        if first_data.starts_with(&[0x1f, 0x8b]) {
-            header.tile_compression = 1;
-        } else {
-            header.tile_compression = 0;
-        }
-    }
-    header.internal_compression = 0;
+    let gzip = |bytes: &[u8]| bytes.starts_with(&[0x1f, 0x8b]);
+    let compressed = tiles.first().is_some_and(|(_, data)| gzip(data));
+    anyhow::ensure!(
+        tiles.iter().all(|(_, data)| gzip(data) == compressed),
+        "mixed gzip and uncompressed tiles"
+    );
+    header.tile_compression = if compressed { 2 } else { 1 };
+    header.internal_compression = 1;
 
-    let file = File::create(output)
+    let metadata = super::copy_metadata::from_mbtiles(&conn, &mut header)?;
+    let staged = crate::archive_output::stage(output)?;
+    let file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
     write_header(&file, &header)?;
 
@@ -1789,31 +1838,35 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         .context("seek root directory")?;
     file.write_all(&dir_bytes).context("write root directory")?;
 
+    file.write_all(&metadata).context("write metadata")?;
     file.seek(SeekFrom::Start(header.data_offset))
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;
 
+    drop(file);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(())
 }
 
 pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_pmtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
     let header = read_header(&file).context("read header")?;
+    anyhow::ensure!(
+        header.tile_type != TILE_TYPE_MLT,
+        "MLT is supported in PMTiles only. Cannot copy MLT to MBTiles."
+    );
 
     let mut file = file;
-    file.seek(SeekFrom::Start(header.root_offset))
-        .context("seek root directory")?;
-    let mut dir_buf = vec![0u8; header.root_length as usize];
-    file.read_exact(&mut dir_buf)
-        .context("read root directory")?;
-    let dir_bytes = decode_internal_bytes(dir_buf, header.internal_compression)?;
-    let entries = decode_directory(&dir_bytes)?;
+    let root = read_directory_section(&file, &header, header.root_offset, header.root_length)?;
+    let mut directory = DirectoryCursor::new(root);
 
-    let mut output_conn = Connection::open(output)
+    let staged = crate::archive_output::stage(output)?;
+    let mut output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
     output_conn
         .execute_batch(
@@ -1832,25 +1885,27 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let tx = output_conn
         .transaction()
         .context("begin output transaction")?;
+    super::copy_metadata::to_mbtiles(&file, &header, &tx)?;
 
-    for entry in entries {
-        let mut data = vec![0u8; entry.length as usize];
-        let data_offset = header.data_offset + entry.offset;
+    let range = 0..zoom_start_id(32);
+    while let Some((ids, entry)) = directory.next_entry(&range, |e| read_leaf(&file, &header, e))? {
+        let data_offset = section_offset(header.data_offset, header.data_length, &entry)?;
         file.seek(SeekFrom::Start(data_offset))
             .context("seek tile")?;
+        let mut data = vec![0; entry.length as usize];
         file.read_exact(&mut data).context("read tile data")?;
-
-        for i in 0..entry.run_length.max(1) {
-            let tile_id = entry.tile_id + i as u64;
+        for tile_id in ids {
             let (z, x, y) = tile_id_to_xyz(tile_id);
+            let tms_row = (1u32 << z) - 1 - y;
             tx.execute(
                 "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                (z as i64, x as i64, y as i64, data.clone()),
+                (z as i64, x as i64, tms_row as i64, data.as_slice()),
             )
             .context("insert tile")?;
         }
     }
 
     tx.commit().context("commit output")?;
+    crate::archive_output::publish_mb(output_conn, staged, output)?;
     Ok(())
 }

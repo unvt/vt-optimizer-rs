@@ -124,7 +124,13 @@ fn main() -> Result<()> {
             println!("copy: input={}", args.input.display());
         }
         Some(Command::Verify(args)) => {
-            println!("verify: input={}", args.input.display());
+            let tiles = vt_optimizer::verify::verify_with_options(&args.input, args.deep)
+                .with_context(|| format!("verify {}", args.input.display()))?;
+            if args.deep {
+                println!("structure and payloads OK: {tiles} tiles")
+            } else {
+                println!("structure OK: {tiles} tiles (payloads unchecked)")
+            }
         }
         None => {
             let Some(input) = cli.mbtiles.as_ref() else {
@@ -743,6 +749,10 @@ fn run_inspect(mut args: vt_optimizer::cli::InspectArgs) -> Result<()> {
 }
 
 fn run_optimize(args: vt_optimizer::cli::OptimizeArgs) -> Result<()> {
+    anyhow::ensure!(
+        !args.resume && args.checkpoint.is_none(),
+        "checkpoint and resume are not supported yet. Remove --checkpoint and --resume to start a new optimization."
+    );
     let report_format = args.report_format;
     let emit_logs = report_format == ReportFormat::Text;
     let decision = plan_optimize(

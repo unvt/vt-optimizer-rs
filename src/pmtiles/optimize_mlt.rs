@@ -13,15 +13,6 @@ use std::{
     path::Path,
 };
 
-// PMTiles v3 uses 1=none, 2=gzip and 3=brotli. The existing encoder uses 0-based IDs.
-pub(super) fn compress(bytes: &[u8], code: u8) -> Result<Vec<u8>> {
-    match code {
-        0 | 1 => Ok(bytes.to_vec()),
-        2 | 3 => encode_internal_bytes(bytes, code - 1),
-        _ => anyhow::bail!("unsupported MLT PMTiles compression: {code}"),
-    }
-}
-
 fn metadata(
     mut file: &File,
     h: &Header,
@@ -51,12 +42,13 @@ fn metadata(
         }
     }
     map.remove("tilestats");
-    compress(&serde_json::to_vec(&json)?, h.internal_compression)
+    encode_internal_bytes(&serde_json::to_vec(&json)?, h.internal_compression)
 }
 
 fn directories(entries: &[Entry], compression: u8) -> Result<(Vec<u8>, Vec<u8>)> {
     const MAX_ROOT: usize = 16384 - HEADER_SIZE;
-    let encode = |entries: &[Entry]| compress(&encode_directory(entries)?, compression);
+    let encode =
+        |entries: &[Entry]| encode_internal_bytes(&encode_directory(entries)?, compression);
     if entries.len() <= 4096 {
         let root = encode(entries)?;
         if root.len() <= MAX_ROOT {
@@ -154,7 +146,7 @@ pub(super) fn write(
             let encoded = if optimized == payload {
                 bytes.clone()
             } else {
-                compress(&optimized, h.tile_compression)?
+                encode_internal_bytes(&optimized, h.tile_compression)?
             };
             if let Some(last) = entries.last_mut()
                 && last.tile_id + u64::from(last.run_length) == id
@@ -188,7 +180,6 @@ pub(super) fn write_archive(
     entries: &[Entry],
     mut data: impl Read,
 ) -> Result<()> {
-    let dir = output.parent().unwrap_or(Path::new("."));
     if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
         h.min_zoom = tile_id_to_xyz(first.tile_id).0;
         h.max_zoom = tile_id_to_xyz(last.tile_id + u64::from(last.run_length) - 1).0;
@@ -208,13 +199,15 @@ pub(super) fn write_archive(
     h.n_tile_entries = entries.len() as u64;
     h.n_tile_contents = h.n_tile_entries;
     h.clustered = 1;
-    let mut out = tempfile::NamedTempFile::new_in(dir)?;
-    write_header(out.as_file(), &h)?;
+    let staged = crate::archive_output::stage(output)?;
+    let mut out = File::create(&staged)?;
+    write_header(&out, &h)?;
     out.write_all(&root)?;
     out.write_all(&metadata)?;
     out.write_all(&leaves)?;
     std::io::copy(&mut data, &mut out)?;
-    out.persist(output)?;
+    drop(out);
+    crate::archive_output::publish_pm(staged, output)?;
     Ok(())
 }
 

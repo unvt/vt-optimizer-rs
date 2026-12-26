@@ -77,6 +77,8 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ## 3. 入出力フォーマット
 
+`copy`、`optimize`、`simplify` は入出力が同一ファイルの場合、書き込み前にエラーを返す。別名のハードリンクとシンボリックリンクも対象とする。
+
 ### 3.1 MBTiles
 
 * SQLite コンテナで、`tiles(zoom_level, tile_column, tile_row, tile_data)` を基本形（vt-optimizer 準拠）。
@@ -87,6 +89,8 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 * 内部表現は **XYZ**（z/x/y）に統一し、入出力境界で MBTiles 規約へ変換する。
 
 ### 3.2 PMTiles（v3）
+
+出力の内部圧縮とタイル圧縮は 1（非圧縮）、2（gzip）、3（Brotli）を共通で使用する。旧版の誤った圧縮番号は読み込み時に限り互換処理する。MBTiles からの変換で gzip と非圧縮が混在する場合はエラーとする。
 
 * 入力/出力とも **PMTiles v3** を基本対象とする。
 * PMTiles は「単一ファイルのタイルアーカイブ」で、一般にリモート Range を想定した設計だが、本仕様では **ローカルファイルとして読み書き** する。
@@ -160,8 +164,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 * `--read-cache-mb <mb>`: 読み取り側 SQLite cache サイズ（MB）
 * `--write-cache-mb <mb>`: 書き込み側 SQLite cache サイズ（MB）
 * `--drop-empty-tiles`: optimize 後に空タイルを出力しない（サイズ削減優先）
-* `--checkpoint <path>`: sidecar 状態ファイル（JSON/SQLite）
-* `--resume`: checkpoint があれば再開
+* `--checkpoint <path>` と `--resume` は未対応。指定した場合は入出力を開く前にエラー終了する。第7章の再開仕様は将来の設計。
 * `--log <level>`: `error|warn|info|debug|trace`
 * `--report-format <text|json|ndjson>`: レポート出力形式（stdout）
 
@@ -196,6 +199,9 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 * `inspect` はファイル単位の `file_layers` が対象で、単一タイルの `tile_summary` は従来通り。新オプションを指定した NDJSON では `type=layer` の各行の `layer` に集計値を出力する。`compare --tile` は指定座標で同じ集計を行う。
 
 ### 4.5 optimize
+
+MVT の PMTiles でも `--drop-empty-tiles` を指定した場合は地物が残らなかった座標を省き、残った座標からヘッダーのズーム範囲を求める。全件削除時は最小・最大ともに 0 とする。
+MVT の PMTiles でも最適化後に残ったレイヤーだけを `vector_layers` に含め、古い `tilestats` は除去する。独自フィールドは JSON 型を保持する。
 
 MLT の場合、入力と同じタイル形式・圧縮方式（非圧縮、gzip、Brotli）で PMTiles に書き出す。
 
@@ -238,6 +244,14 @@ style 解釈はユーザーが選べる：
 
 ---
 
+#### 出力の公開
+
+出力は同じディレクトリ内の一時ファイルに書く。MBTiles は SQLite の quick_check を実施し、既存の出力先には上書きしない。PMTiles は構造検査に成功した時点で出力先を置き換える。どちらもデコード検査には別途 `verify --deep` を使う。
+
+#### PMTiles から MBTiles への copy
+
+ルートとリーフをタイル ID 順に走査する。`run_length = 0` はリーフへの参照として処理し、タイル行を生成しない。正の長さの区間は本体を一度読み、区間内の各座標に同じバイト列を 1 行ずつ格納する。リーフ領域外を指す参照はエラーとする。
+
 ### 4.7 compare
 
 `vt-optimizer compare a.pmtiles b.pmtiles` で A を基準に B との差（B − A）を表示する。
@@ -259,6 +273,10 @@ style 解釈はユーザーが選べる：
 * `--parts`（パート数）、`--length`（線長）、`--area`（面積）は排他的。線長と面積は 256 px 換算で地物ごとに四捨五入する。線分の中点は座標値の小数部を切り捨ててから判定する。面積は各リングをタイル境界でクリップし、内周分を引く。バッファを含める場合は中点判定とクリップを省く。
 * `--dump Z/X/Y/LAYER` はバッファも含め、指定属性と各パートの点数、長さ（px）、始終点（extent 4096 換算）を表示する。面は外周を対象とする。
 * `--report-format json` はレイヤー名をキーに `total`、`by_zoom`、`by_value` の各値を [A, B] で返す。欠損は 0 とする。dump は入力順に地物配列を 2 つ返す。
+
+### 4.9 verify
+
+`verify <input>` は読み取り専用で構造を検査し、異常時は非ゼロ終了する。PMTiles v3 はセクション境界、ディレクトリ参照、タイル区間、既知の座標数とエントリ数を照合する。MBTiles は SQLite の整合性、座標の範囲と重複、タイル本体の有無を検査する。既定ではタイル本体はデコードしない。`--deep` で MVT・MLT を展開してデコードし、失敗時は XYZ（連続区間では先頭）を返す。
 
 ## 5. Style 解釈仕様（Mapbox / MapLibre）
 

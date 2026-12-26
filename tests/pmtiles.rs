@@ -196,6 +196,58 @@ fn mbtiles_to_pmtiles_and_back_preserves_counts() {
 }
 
 #[test]
+fn optimized_mvt_metadata_keeps_json_types_and_only_surviving_layers() {
+    use vt_optimizer::pmtiles::{
+        Entry, build_header_with_metadata, decode_internal_bytes, encode_directory, read_header,
+        write_header,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("in.pmtiles");
+    let output = d.path().join("out.pmtiles");
+    let style = d.path().join("style.json");
+    fs::write(&style,r#"{"version":8,"sources":{"osm":{"type":"vector"}},"layers":[{"id":"roads","type":"line","source":"osm","source-layer":"roads"}]}"#).unwrap();
+    let bytes = create_layer_tile();
+    let meta=br#"{"vector_layers":[{"id":"roads"},{"id":"buildings"}],"custom":{"enabled":true},"tilestats":{},"minzoom":0}"#;
+    let root = encode_directory(&[Entry {
+        tile_id: 1,
+        run_length: 1,
+        length: bytes.len() as u32,
+        offset: 0,
+    }])
+    .unwrap();
+    let h = build_header_with_metadata(
+        root.len() as u64,
+        meta.len() as u64,
+        bytes.len() as u64,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+    );
+    let mut f = File::create(&input).unwrap();
+    write_header(&f, &h).unwrap();
+    for data in [root.as_slice(), meta.as_slice(), bytes.as_slice()] {
+        f.write_all(data).unwrap();
+    }
+    drop(f);
+    prune_pmtiles_layer_only(&input, &output, &read_style(&style).unwrap(), false, true).unwrap();
+    let mut f = File::open(&output).unwrap();
+    let h = read_header(&f).unwrap();
+    f.seek(SeekFrom::Start(h.metadata_offset)).unwrap();
+    let mut meta = vec![0; h.metadata_length as usize];
+    f.read_exact(&mut meta).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&decode_internal_bytes(meta, h.internal_compression).unwrap())
+            .unwrap();
+    assert_eq!(json["vector_layers"], serde_json::json!([{"id":"roads"}]));
+    assert_eq!(json["custom"]["enabled"], true);
+    assert_eq!(json["minzoom"], 1);
+    assert!(json.get("tilestats").is_none());
+}
+
+#[test]
 fn inspect_pmtiles_reads_metadata() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pmtiles = dir.path().join("metadata.pmtiles");
@@ -285,6 +337,42 @@ fn prune_pmtiles_removes_unlisted_layers() {
     let layers = reader.get_layer_metadata().expect("layers");
     assert_eq!(layers.len(), 1);
     assert_eq!(layers[0].name, "roads");
+}
+
+#[test]
+fn optimize_mvt_drops_empty_coordinates_only_when_requested() {
+    use vt_optimizer::pmtiles::{prune_pmtiles_with_options, read_header};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("in.mbtiles");
+    let pm = dir.path().join("in.pmtiles");
+    create_layer_mbtiles(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO tiles SELECT 1,0,0,tile_data FROM tiles", [])
+        .unwrap();
+    mbtiles_to_pmtiles(&db, &pm).unwrap();
+    for (min_zoom, drop_empty, expected) in [
+        (1, false, (2, 0, 1)),
+        (1, true, (1, 1, 1)),
+        (2, true, (0, 0, 0)),
+    ] {
+        let path = dir.path().join("style.json");
+        fs::write(&path,serde_json::json!({"version":8,"sources":{"osm":{"type":"vector"}},"layers":[{"id":"roads","type":"line","source":"osm","source-layer":"roads","minzoom":min_zoom}]}).to_string()).unwrap();
+        let out = dir
+            .path()
+            .join(format!("out-{min_zoom}-{drop_empty}.pmtiles"));
+        prune_pmtiles_with_options(
+            &pm,
+            &out,
+            &read_style(&path).unwrap(),
+            false,
+            true,
+            drop_empty,
+        )
+        .unwrap();
+        let h = read_header(&File::open(out).unwrap()).unwrap();
+        assert_eq!((h.n_addressed_tiles, h.min_zoom, h.max_zoom), expected);
+    }
 }
 
 #[test]
@@ -449,7 +537,7 @@ fn inspect_pmtiles_collects_top_tiles() {
     let tile = &report.top_tiles[0];
     assert_eq!(tile.zoom, 1);
     assert_eq!(tile.x, 1);
-    assert_eq!(tile.y, 1);
+    assert_eq!(tile.y, 0);
     assert_eq!(tile.bytes, 20);
 }
 
@@ -501,6 +589,16 @@ fn mlt_archive(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
+#[test]
+fn copy_does_not_put_mlt_in_mbtiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("mlt.pmtiles");
+    let output = dir.path().join("out.mbtiles");
+    mlt_archive(&input, &[1, 2, 3]);
+    let err = pmtiles_to_mbtiles(&input, &output).unwrap_err();
+    assert!(err.to_string().contains("MLT"));
+    assert!(!output.exists());
+}
 #[test]
 fn inspect_mlt_layers_and_filtered_tile() {
     // Tag 01, layer "poi", one point (1,2) with unsigned rank=7.
@@ -858,4 +956,93 @@ fn simplify_mlt_filters_layers_and_preserves_coordinates_ids_and_properties() {
         f.geometry(),
         &Geometry::LineString(LineString::from(vec![(-4, 1), (8, 1)]))
     );
+}
+
+#[test]
+fn copy_expands_runs_in_root_and_leaf_directories() {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let data = create_layer_tile();
+    let entries = encode_directory(&[Entry {
+        tile_id: 1,
+        run_length: 2,
+        offset: 0,
+        length: data.len() as u32,
+    }])
+    .unwrap();
+    for leaf in [false, true] {
+        let input = dir.path().join(format!("{leaf}.pmtiles"));
+        let output = input.with_extension("mbtiles");
+        let (root, leaves) = if leaf {
+            (
+                encode_directory(&[Entry {
+                    tile_id: 1,
+                    run_length: 0,
+                    offset: 0,
+                    length: entries.len() as u32,
+                }])
+                .unwrap(),
+                entries.as_slice(),
+            )
+        } else {
+            (entries.clone(), &[][..])
+        };
+        let mut header = build_header(root.len() as u64, data.len() as u64, 1, 1, 1);
+        header.tile_type = 1;
+        header.n_addressed_tiles = 2;
+        header.leaf_offset = header.data_offset;
+        header.leaf_length = leaves.len() as u64;
+        header.data_offset += header.leaf_length;
+        let mut f = File::create(&input).unwrap();
+        write_header(&f, &header).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(leaves).unwrap();
+        f.write_all(&data).unwrap();
+        drop(f);
+        pmtiles_to_mbtiles(&input, &output).unwrap();
+        let db = rusqlite::Connection::open(output).unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY tile_row",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "leaf={leaf}");
+        assert_eq!(rows, vec![(1, 0, 0, data.clone()), (1, 0, 1, data.clone())]);
+    }
+}
+
+#[test]
+fn copy_rejects_leaf_pointer_outside_leaf_section() {
+    use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad.pmtiles");
+    let root = encode_directory(&[Entry {
+        tile_id: 0,
+        run_length: 0,
+        offset: 0,
+        length: 1,
+    }])
+    .unwrap();
+    let mut header = build_header(root.len() as u64, 1, 1, 0, 0);
+    header.leaf_offset = header.data_offset;
+    // The byte belongs to tile data, not to the empty leaf section.
+    let mut f = File::create(&input).unwrap();
+    write_header(&f, &header).unwrap();
+    f.write_all(&root).unwrap();
+    f.write_all(&[0]).unwrap();
+    drop(f);
+    let err = pmtiles_to_mbtiles(&input, &input.with_extension("mbtiles")).unwrap_err();
+    assert!(err.to_string().contains("outside section"));
 }

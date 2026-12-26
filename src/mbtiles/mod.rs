@@ -1592,9 +1592,11 @@ fn select_tile_count_query(conn: &Connection, with_zoom: bool) -> Result<String>
 pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
-    let mut output_conn = Connection::open(output)
+    let staged = crate::archive_output::stage(output)?;
+    let mut output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
     let schema_mode = tiles_schema_mode(&input_conn)?;
     create_output_schema(&output_conn, schema_mode)?;
@@ -1667,6 +1669,7 @@ pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
     }
 
     tx.commit().context("commit output")?;
+    crate::archive_output::publish_mb(output_conn, staged, output)?;
     Ok(())
 }
 
@@ -1679,11 +1682,13 @@ pub fn prune_mbtiles_layer_only(
 ) -> Result<PruneStats> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
     apply_read_pragmas_with_cache(&input_conn, options.read_cache_mb)?;
-    let mut output_conn = Connection::open(output)
+    let staged = crate::archive_output::stage(output)?;
+    let mut output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
     apply_write_pragmas_with_cache(&output_conn, options.write_cache_mb)?;
     let schema_mode = tiles_schema_mode(&input_conn)?;
@@ -1972,6 +1977,7 @@ pub fn prune_mbtiles_layer_only(
     }
 
     tx.commit().context("commit output")?;
+    crate::archive_output::publish_mb(output_conn, staged, output)?;
     if apply_filters && stats.unknown_filters > 0 {
         warn!(
             count = stats.unknown_filters,
@@ -2061,10 +2067,12 @@ pub fn simplify_mbtiles_tile(
 ) -> Result<SimplifyStats> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
-    let output_conn = Connection::open(output)
+    let staged = crate::archive_output::stage(output)?;
+    let output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
 
     let schema_mode = tiles_schema_mode(&input_conn)?;
@@ -2126,6 +2134,7 @@ pub fn simplify_mbtiles_tile(
         }
     }
 
+    crate::archive_output::publish_mb(output_conn, staged, output)?;
     Ok(stats)
 }
 

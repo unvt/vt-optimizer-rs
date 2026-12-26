@@ -1839,7 +1839,9 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         });
     }
 
-    let dir_bytes = encode_directory(&entries)?;
+    // Use gzip for index and metadata so readers expecting gzip can open the archive.
+    const GZIP: u8 = 2;
+    let (dir_bytes, leaves) = super::optimize_mlt::directories(&entries, GZIP)?;
     let mut header = build_header(
         dir_bytes.len() as u64,
         data_section.len() as u64,
@@ -1855,9 +1857,13 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         "mixed gzip and uncompressed tiles"
     );
     header.tile_compression = if compressed { 2 } else { 1 };
-    header.internal_compression = 1;
+    header.internal_compression = GZIP;
+    header.clustered = 1;
 
     let metadata = super::copy_metadata::from_mbtiles(&conn, &mut header)?;
+    header.leaf_offset = header.data_offset;
+    header.leaf_length = leaves.len() as u64;
+    header.data_offset += header.leaf_length;
     let staged = crate::archive_output::stage(output)?;
     let file = File::create(&staged)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
@@ -1869,6 +1875,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     file.write_all(&dir_bytes).context("write root directory")?;
 
     file.write_all(&metadata).context("write metadata")?;
+    file.write_all(&leaves).context("write leaf directories")?;
     file.seek(SeekFrom::Start(header.data_offset))
         .context("seek data")?;
     file.write_all(&data_section).context("write data")?;

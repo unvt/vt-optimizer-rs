@@ -61,7 +61,8 @@ If you want vt-optimizer-style usage, see the Legacy section first.
 
 Run `vt-optimizer verify archive.pmtiles` or `vt-optimizer verify archive.mbtiles`
 to check the archive structure read-only. Errors return a nonzero exit status.
-This check does not decode tile payloads.
+Add `--deep` to decode MVT or MLT payloads and report failing XYZ coordinates.
+A shared PMTiles run is decoded once. The default checks structure only.
 
 ### Inspect
 

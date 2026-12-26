@@ -59,7 +59,7 @@ pub enum Command {
     Optimize(OptimizeArgs),
     Simplify(SimplifyArgs),
     Copy(CopyArgs),
-    /// Check archive structure without decoding payloads.
+    /// Check archive structure and optionally decode payloads.
     Verify(VerifyArgs),
 }
 
@@ -260,6 +260,9 @@ pub struct CopyArgs {
 
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
+    /// Decompress and decode MVT or MLT payloads.
+    #[arg(long)]
+    pub deep: bool,
     pub input: PathBuf,
 }
 

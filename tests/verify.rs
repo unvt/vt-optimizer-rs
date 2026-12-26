@@ -66,3 +66,27 @@ fn verify_checks_mbtiles_rows_and_duplicates() {
         .unwrap();
     verify(&p, false);
 }
+
+#[test]
+fn deep_reports_bad_gzip_with_xyz() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("test.mbtiles");
+    let db = rusqlite::Connection::open(&p).unwrap();
+    db.execute_batch("CREATE TABLE metadata(name TEXT,value TEXT); CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB); INSERT INTO tiles VALUES(1,0,1,x'1f8b00');").unwrap();
+    let deep = || {
+        Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("verify")
+            .arg(&p)
+            .arg("--deep")
+            .output()
+            .unwrap()
+    };
+    verify(&p, true);
+    let r = deep();
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("1/0/0"));
+    db.execute("UPDATE tiles SET tile_data=x'1a0a0a04726f616428207802'", [])
+        .unwrap();
+    let r = deep();
+    assert!(r.status.success(), "{r:?}");
+}

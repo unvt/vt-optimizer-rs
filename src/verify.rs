@@ -1,4 +1,4 @@
-//! Read-only archive structure checks. Payloads are not decoded here.
+//! Read-only archive structure checks. Decode payloads only on request.
 use crate::{
     format::TileFormat,
     pmtiles::{self, HEADER_SIZE, Header, VERSION},
@@ -12,27 +12,36 @@ use std::{
 };
 
 pub fn verify(path: &Path) -> Result<u64> {
+    verify_with_options(path, false)
+}
+
+pub fn verify_with_options(path: &Path, deep: bool) -> Result<u64> {
     match TileFormat::from_extension(path).context("expected .mbtiles or .pmtiles")? {
-        TileFormat::Pmtiles => verify_pmtiles(path),
-        TileFormat::Mbtiles => verify_mbtiles(path),
+        TileFormat::Pmtiles => verify_pmtiles(path, deep),
+        TileFormat::Mbtiles => verify_mbtiles(path, deep),
     }
 }
 
-fn verify_mbtiles(path: &Path) -> Result<u64> {
+fn verify_mbtiles(path: &Path, deep: bool) -> Result<u64> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("BEGIN")?;
     let integrity: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "SQLite integrity check: {integrity}");
     db.prepare("SELECT name,value FROM metadata")
         .context("invalid metadata schema")?;
-    let source=if db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tiles' COLLATE NOCASE AND type IN ('table','view'))",[],|r|r.get::<_,bool>(0))?{
- "tiles"
- }else{
- "map LEFT JOIN images USING(tile_id)"
- };
+    let has_tiles:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tiles' COLLATE NOCASE AND type IN ('table','view'))",
+        [],|r|r.get(0)
+    )?;
+    let source = if has_tiles {
+        "tiles"
+    } else {
+        "map LEFT JOIN images USING(tile_id)"
+    };
+    let payload = if deep { ",tile_data" } else { "" };
     let mut stmt = db
         .prepare(&format!(
-            "SELECT zoom_level,tile_column,tile_row,typeof(tile_data) FROM {source} ORDER BY 1,2,3"
+            "SELECT zoom_level,tile_column,tile_row,typeof(tile_data){payload} FROM {source} ORDER BY 1,2,3"
         ))
         .context("invalid tile schema")?;
     let mut rows = stmt.query([])?;
@@ -52,13 +61,32 @@ fn verify_mbtiles(path: &Path) -> Result<u64> {
             r.get::<_, String>(3)? == "blob",
             "missing tile data at TMS {z}/{x}/{y}"
         );
+        if deep {
+            let data: Vec<u8> = r.get(4)?;
+            let y_xyz = (1u32 << z) - 1 - y;
+            crate::mbtiles::decode_tile_payload(&data)
+                .and_then(|bytes| decode(1, bytes))
+                .with_context(|| format!("tile {z}/{x}/{y_xyz}"))?;
+        }
         last = Some((z, x, y));
         count += 1;
     }
     Ok(count)
 }
 
+fn decode(kind: u8, data: Vec<u8>) -> Result<()> {
+    pmtiles::accumulate_layers_with_options(
+        &mut Default::default(),
+        kind,
+        data,
+        1,
+        Default::default(),
+        false,
+    )
+}
+
 struct Index<'a> {
+    deep: bool,
     file: &'a File,
     header: &'a Header,
     end: u64,
@@ -111,6 +139,17 @@ impl Index<'_> {
                     .checked_add(e.run_length.into())
                     .context("tile ID overflow")?;
                 ensure!(self.end <= u64::MAX / 3, "invalid tile ID");
+                if self.deep {
+                    let (z, x, y) = pmtiles::tile_id_to_xyz(e.tile_id);
+                    let mut file = self.file;
+                    file.seek(SeekFrom::Start(h.data_offset + e.offset))?;
+                    let mut data = vec![0; e.length as usize];
+                    file.read_exact(&mut data)
+                        .with_context(|| format!("read tile {z}/{x}/{y}"))?;
+                    pmtiles::decode_tile_payload_pmtiles(&data, h.tile_compression)
+                        .and_then(|bytes| decode(h.tile_type, bytes))
+                        .with_context(|| format!("tile {z}/{x}/{y}"))?;
+                }
                 self.entries += 1;
                 self.addressed += u64::from(e.run_length);
             }
@@ -119,7 +158,7 @@ impl Index<'_> {
     }
 }
 
-fn verify_pmtiles(path: &Path) -> Result<u64> {
+fn verify_pmtiles(path: &Path, deep: bool) -> Result<u64> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let h = pmtiles::read_header(&file)?;
@@ -151,7 +190,12 @@ fn verify_pmtiles(path: &Path) -> Result<u64> {
         prev = start + len;
     }
     pmtiles::read_metadata_section(&file, &h).context("metadata section")?;
+    ensure!(
+        !deep || matches!(h.tile_type, 0 | 1 | 6),
+        "deep verification requires MVT or MLT"
+    );
     let mut index = Index {
+        deep,
         file: &file,
         header: &h,
         end: 0,

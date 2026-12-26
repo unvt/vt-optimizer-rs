@@ -1,8 +1,8 @@
 use crate::counting::CountOptions;
 use crate::mbtiles::{
     HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
-    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, prune_tile_layers,
-    simplify_tile_payload,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram,
+    prune_recording_layers, simplify_tile_payload,
 };
 use crate::pmtiles::{
     LayerAccum, StatAccum,
@@ -1547,12 +1547,10 @@ pub fn prune_pmtiles_with_options(
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)?;
 
-    let metadata = read_metadata_section(&file, &header)?;
+    let mut retained = HashSet::new();
     let keep_layers = style.source_layers();
     let mut stats = PruneStats::default();
     let mut tiles: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut min_zoom = u8::MAX;
-    let mut max_zoom = u8::MIN;
 
     let mut stack = vec![root_entries];
     let mut file = file;
@@ -1578,20 +1576,18 @@ pub fn prune_pmtiles_with_options(
             for idx in 0..run {
                 let tile_id = entry.tile_id + idx as u64;
                 let (z, _x, _y) = tile_id_to_xyz(tile_id);
-                let encoded = prune_tile_layers(
+                let encoded = prune_recording_layers(
                     &payload,
                     z,
                     style,
                     &keep_layers,
                     apply_filters,
                     keep_unknown_filters,
-                    &mut stats,
+                    (&mut stats, Some(&mut retained)),
                 )?;
                 if drop_empty_tiles && encoded.empty {
                     continue;
                 }
-                min_zoom = min_zoom.min(z);
-                max_zoom = max_zoom.max(z);
                 let tile_data =
                     encode_tile_payload_pmtiles(&encoded.bytes, header.tile_compression)?;
                 tiles.push((tile_id, tile_data));
@@ -1614,50 +1610,21 @@ pub fn prune_pmtiles_with_options(
         });
     }
 
-    let dir_bytes = encode_directory(&entries)?;
-    let dir_section = encode_internal_bytes(&dir_bytes, header.internal_compression)?;
-    let metadata_bytes = if metadata.is_empty() {
-        Vec::new()
-    } else {
-        let mut map = serde_json::Map::new();
-        for (key, value) in metadata.into_iter() {
-            map.insert(key, Value::String(value));
-        }
-        let json = Value::Object(map).to_string();
-        encode_internal_bytes(json.as_bytes(), header.internal_compression)?
-    };
-    let header = build_header_with_metadata(
-        dir_section.len() as u64,
-        metadata_bytes.len() as u64,
-        data_section.len() as u64,
-        entries.len() as u64,
-        if min_zoom == u8::MAX { 0 } else { min_zoom },
-        if max_zoom == u8::MIN { 0 } else { max_zoom },
-        header.internal_compression,
-        header.tile_compression,
-        header.tile_type,
-    );
-
-    let staged = crate::archive_output::stage(output)?;
-    let mut file = File::create(&staged)
-        .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;
-    write_header(&file, &header).context("write header")?;
-    file.seek(SeekFrom::Start(header.root_offset))
-        .context("seek root directory")?;
-    file.write_all(&dir_section)
-        .context("write root directory")?;
-
-    if header.metadata_length > 0 {
-        file.seek(SeekFrom::Start(header.metadata_offset))
-            .context("seek metadata")?;
-        file.write_all(&metadata_bytes).context("write metadata")?;
+    // Both vector formats derive the metadata and directory from retained content.
+    let mut header = header;
+    if entries.is_empty() {
+        header.min_zoom = 0;
+        header.max_zoom = 0;
+        header.center_zoom = 0;
     }
-    file.seek(SeekFrom::Start(header.data_offset))
-        .context("seek data")?;
-    file.write_all(&data_section).context("write data")?;
-
-    drop(file);
-    crate::archive_output::publish_pm(staged, output)?;
+    super::optimize_mlt::write_archive(
+        &file,
+        header,
+        output,
+        &retained,
+        &entries,
+        data_section.as_slice(),
+    )?;
     Ok(stats)
 }
 

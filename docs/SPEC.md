@@ -199,6 +199,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 ### 4.5 optimize
 
 MVT の PMTiles でも `--drop-empty-tiles` を指定した場合は地物が残らなかった座標を省き、残った座標からヘッダーのズーム範囲を求める。全件削除時は最小・最大ともに 0 とする。
+MVT の PMTiles でも最適化後に残ったレイヤーだけを `vector_layers` に含め、古い `tilestats` は除去する。独自フィールドは JSON 型を保持する。
 
 MLT の場合、入力と同じタイル形式・圧縮方式（非圧縮、gzip、Brotli）で PMTiles に書き出す。
 

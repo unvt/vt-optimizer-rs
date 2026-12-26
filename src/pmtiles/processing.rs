@@ -18,6 +18,7 @@ use brotli::{CompressorWriter, Decompressor};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use rayon::prelude::*;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -805,6 +806,55 @@ pub fn build_file_layer_list_pmtiles(
         CountOptions::default(),
     )
 }
+const PAR_BATCH_SIZE: usize = 256;
+
+#[derive(Default)]
+struct LayerBatchTiming {
+    decompress: Duration,
+    decode: Duration,
+    bytes_decoded: u64,
+    decoded_entries: u64,
+}
+
+fn flush_layer_batch(
+    batch: &mut Vec<(Vec<u8>, u64)>,
+    tile_type: u8,
+    tile_compression: u8,
+    counts: CountOptions,
+    map: &mut BTreeMap<String, LayerAccum>,
+    debug_timing: bool,
+) -> Result<LayerBatchTiming> {
+    if batch.is_empty() {
+        return Ok(LayerBatchTiming::default());
+    }
+    let items = std::mem::take(batch);
+    let results: Result<Vec<(BTreeMap<String, LayerAccum>, u64, Duration, Duration)>> = items
+        .into_par_iter()
+        .map(|(data, selected)| {
+            let t_dec = debug_timing.then(Instant::now);
+            let payload = decode_tile_payload_pmtiles(&data, tile_compression)?;
+            let dec_dur = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
+            let decoded_len = payload.len() as u64;
+            let mut local: BTreeMap<String, LayerAccum> = BTreeMap::new();
+            let t_acc = debug_timing.then(Instant::now);
+            accumulate_layers_with_options(&mut local, tile_type, payload, selected, counts, true)?;
+            let acc_dur = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
+            Ok((local, decoded_len, dec_dur, acc_dur))
+        })
+        .collect();
+    let mut timing = LayerBatchTiming::default();
+    for (local, decoded_len, dec_dur, acc_dur) in results? {
+        timing.bytes_decoded += decoded_len;
+        timing.decompress += dec_dur;
+        timing.decode += acc_dur;
+        timing.decoded_entries += 1;
+        for (name, accum) in local {
+            map.entry(name).or_default().merge(accum);
+        }
+    }
+    Ok(timing)
+}
+
 fn counted_layers(
     mut file: &File,
     header: &Header,
@@ -831,6 +881,7 @@ fn counted_layers(
     let mut dir_reads = 0u64;
     let mut bytes_read = 0u64;
     let mut bytes_decoded = 0u64;
+    let mut batch: Vec<(Vec<u8>, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
 
     while let Some(entries) = stack.pop() {
         for entry in entries.iter() {
@@ -880,27 +931,35 @@ fn counted_layers(
                 io_elapsed += t_io.elapsed();
                 bytes_read += data.len() as u64;
             }
-            let t_dec = debug_timing.then(Instant::now);
-            let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
-            if let Some(t_dec) = t_dec {
-                decompress_elapsed += t_dec.elapsed();
-                bytes_decoded += payload.len() as u64;
-            }
-            let t_acc = debug_timing.then(Instant::now);
-            accumulate_layers_with_options(
-                &mut map,
-                header.tile_type,
-                payload,
-                selected,
-                counts,
-                true,
-            )?;
-            if let Some(t_acc) = t_acc {
-                decode_elapsed += t_acc.elapsed();
-                decoded_entries += 1;
+            batch.push((data, selected));
+            if batch.len() >= PAR_BATCH_SIZE {
+                let bt = flush_layer_batch(
+                    &mut batch,
+                    header.tile_type,
+                    header.tile_compression,
+                    counts,
+                    &mut map,
+                    debug_timing,
+                )?;
+                decompress_elapsed += bt.decompress;
+                decode_elapsed += bt.decode;
+                bytes_decoded += bt.bytes_decoded;
+                decoded_entries += bt.decoded_entries;
             }
         }
     }
+    let bt = flush_layer_batch(
+        &mut batch,
+        header.tile_type,
+        header.tile_compression,
+        counts,
+        &mut map,
+        debug_timing,
+    )?;
+    decompress_elapsed += bt.decompress;
+    decode_elapsed += bt.decode;
+    bytes_decoded += bt.bytes_decoded;
+    decoded_entries += bt.decoded_entries;
     if debug_timing {
         tracing::debug!(
             phase = "counted_layers",

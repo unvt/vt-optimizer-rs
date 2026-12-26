@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     cmp::Reverse,
@@ -122,13 +123,15 @@ struct CursorTiming {
     merge_elapsed: Duration,
 }
 
+const PAR_BATCH_SIZE: usize = 256;
+
 struct Cursor {
     file: File,
     header: Header,
     stack: Vec<IntoIter<Entry>>,
     previous_end: u64,
     counts: crate::counting::CountOptions,
-    tile_accum: BTreeMap<String, LayerAccum>,
+    pending_layers: Vec<(Vec<u8>, u64, String)>,
     debug_timing: bool,
     timing: CursorTiming,
 }
@@ -163,7 +166,7 @@ impl Cursor {
                 stack: vec![root.into_iter()],
                 previous_end: 0,
                 counts,
-                tile_accum: BTreeMap::new(),
+                pending_layers: Vec::with_capacity(PAR_BATCH_SIZE),
                 debug_timing: tracing::enabled!(tracing::Level::DEBUG),
                 timing: CursorTiming::default(),
             },
@@ -181,8 +184,7 @@ impl Cursor {
             return Ok(None);
         };
         if let Some(map) = layers {
-            self.add_layers(&entry, ids.end - ids.start, map, is_a)
-                .with_context(|| format!("decode tile {}", xyz(ids.start)))?;
+            self.queue_layers(&entry, ids.end - ids.start, ids.start, map, is_a)?;
         }
         Ok(Some((ids, entry.length)))
     }
@@ -233,7 +235,7 @@ impl Cursor {
         }
         Ok(None)
     }
-    fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
+    fn raw_tile(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let h = &self.header;
         ensure!(
             matches!(h.tile_type, 0 | 1 | 6),
@@ -251,56 +253,91 @@ impl Cursor {
             self.timing.io_elapsed += t_io.elapsed();
             self.timing.bytes_read += data.len() as u64;
         }
+        Ok(data)
+    }
+    fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
+        let data = self.raw_tile(e)?;
         let t_dec = self.debug_timing.then(Instant::now);
-        let payload = decode_tile_payload_pmtiles(&data, h.tile_compression)?;
+        let payload = decode_tile_payload_pmtiles(&data, self.header.tile_compression)?;
         if let Some(t_dec) = t_dec {
             self.timing.decompress_elapsed += t_dec.elapsed();
             self.timing.bytes_decoded += payload.len() as u64;
         }
         Ok(payload)
     }
-    fn add_layers(
+    fn queue_layers(
         &mut self,
         e: &Entry,
         n: u64,
+        first_id: u64,
         map: &mut BTreeMap<String, Layer>,
         is_a: bool,
     ) -> Result<()> {
-        let payload = self.payload(e)?;
-        let h = &self.header;
-        let t_acc = self.debug_timing.then(Instant::now);
-        self.tile_accum.clear();
-        accumulate_layers_with_options(
-            &mut self.tile_accum,
-            h.tile_type,
-            payload,
-            n,
-            self.counts,
-            false,
-        )?;
-        if let Some(t_acc) = t_acc {
-            self.timing.decode_elapsed += t_acc.elapsed();
-            self.timing.decoded_entries += 1;
+        let data = self.raw_tile(e)?;
+        let label = if self.debug_timing {
+            xyz(first_id)
+        } else {
+            String::new()
+        };
+        self.pending_layers.push((data, n, label));
+        if self.pending_layers.len() >= PAR_BATCH_SIZE {
+            self.flush_layers(map, is_a)?;
         }
-        let t_merge = self.debug_timing.then(Instant::now);
-        for (name, stats) in self.tile_accum.iter() {
-            let l = map.entry(name.clone()).or_default();
-            if self.counts.parts {
-                let a = l.parts_a.get_or_insert(0);
-                let b = l.parts_b.get_or_insert(0);
-                *(if is_a { a } else { b }) += stats.part_count;
+        Ok(())
+    }
+    fn flush_layers(&mut self, map: &mut BTreeMap<String, Layer>, is_a: bool) -> Result<()> {
+        if self.pending_layers.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(&mut self.pending_layers);
+        let tile_type = self.header.tile_type;
+        let tile_compression = self.header.tile_compression;
+        let counts = self.counts;
+        let debug_timing = self.debug_timing;
+        let results: Result<Vec<(BTreeMap<String, LayerAccum>, u64, Duration, Duration)>> = items
+            .into_par_iter()
+            .map(|(data, n, label)| {
+                let t_dec = debug_timing.then(Instant::now);
+                let payload = decode_tile_payload_pmtiles(&data, tile_compression)
+                    .with_context(|| format!("decode tile {label}"))?;
+                let dec_dur = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
+                let decoded_len = payload.len() as u64;
+                let mut tile = BTreeMap::new();
+                let t_acc = debug_timing.then(Instant::now);
+                accumulate_layers_with_options(&mut tile, tile_type, payload, n, counts, false)
+                    .with_context(|| format!("decode tile {label}"))?;
+                let acc_dur = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
+                Ok((tile, decoded_len, dec_dur, acc_dur))
+            })
+            .collect();
+        let results = results?;
+        let t_merge = debug_timing.then(Instant::now);
+        for (tile, decoded_len, dec_dur, acc_dur) in results {
+            if debug_timing {
+                self.timing.bytes_decoded += decoded_len;
+                self.timing.decompress_elapsed += dec_dur;
+                self.timing.decode_elapsed += acc_dur;
+                self.timing.decoded_entries += 1;
             }
-            if self.counts.length {
-                let a = l.line_length_px_a.get_or_insert(0.);
-                let b = l.line_length_px_b.get_or_insert(0.);
-                *(if is_a { a } else { b }) += stats.line_length_px;
-            }
-            if is_a {
-                l.features_a += stats.feature_count;
-                l.vertices_a += stats.vertex_count;
-            } else {
-                l.features_b += stats.feature_count;
-                l.vertices_b += stats.vertex_count;
+            for (name, stats) in tile {
+                let l = map.entry(name).or_default();
+                if counts.parts {
+                    let a = l.parts_a.get_or_insert(0);
+                    let b = l.parts_b.get_or_insert(0);
+                    *(if is_a { a } else { b }) += stats.part_count;
+                }
+                if counts.length {
+                    let a = l.line_length_px_a.get_or_insert(0.);
+                    let b = l.line_length_px_b.get_or_insert(0.);
+                    *(if is_a { a } else { b }) += stats.line_length_px;
+                }
+                if is_a {
+                    l.features_a += stats.feature_count;
+                    l.vertices_a += stats.vertex_count;
+                } else {
+                    l.features_b += stats.feature_count;
+                    l.vertices_b += stats.vertex_count;
+                }
             }
         }
         if let Some(t_merge) = t_merge {
@@ -398,6 +435,10 @@ fn compare(args: &CompareArgs) -> Result<Report> {
                 examples.extend((start..end).take(args.topn - examples.len()).map(xyz));
             }
         }
+    }
+    if let Some(map) = &mut report.layers {
+        left.flush_layers(map, true).context("read A")?;
+        right.flush_layers(map, false).context("read B")?;
     }
     report.largest_changes = largest
         .into_sorted_vec()

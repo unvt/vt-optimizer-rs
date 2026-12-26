@@ -3,11 +3,12 @@ use super::{Cursor, xyz, zoom_start};
 use crate::{
     counting::CountOptions,
     mbtiles::{format_property_value, parse_tile_spec},
-    pmtiles::{mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
+    pmtiles::{decode_tile_payload_pmtiles, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
 };
 use anyhow::{Context, Result, ensure};
 use geo_types::{CoordNum, Geometry as G, LineString, Polygon};
 use mlt_core::{Decoder, LendingIterator, ParsedLayer, Parser};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -77,6 +78,91 @@ struct Scan<'a> {
     weights: Vec<(u8, u64)>,
 }
 
+const PAR_BATCH_SIZE: usize = 256;
+
+fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>) {
+    for (name, layer) in src {
+        let out = dst.entry(name).or_default();
+        out.total[0] += layer.total[0];
+        out.total[1] += layer.total[1];
+        for (z, n) in layer.by_zoom {
+            let e = out.by_zoom.entry(z).or_default();
+            e[0] += n[0];
+            e[1] += n[1];
+        }
+        for (v, n) in layer.by_value {
+            let e = out.by_value.entry(v).or_default();
+            e[0] += n[0];
+            e[1] += n[1];
+        }
+    }
+}
+
+fn flush_batch(
+    batch: &mut Vec<(Vec<u8>, Vec<(u8, u64)>, u64)>,
+    tile_type: u8,
+    tile_compression: u8,
+    args: &Args,
+    key_set: &HashSet<&str>,
+    side: usize,
+    dst: &mut BTreeMap<String, Layer>,
+    debug_timing: bool,
+) -> Result<(u64, u64, std::time::Duration, std::time::Duration)> {
+    if batch.is_empty() {
+        return Ok((0, 0, std::time::Duration::ZERO, std::time::Duration::ZERO));
+    }
+    let items = std::mem::take(batch);
+    let results: Result<
+        Vec<(
+            BTreeMap<String, Layer>,
+            u64,
+            std::time::Duration,
+            std::time::Duration,
+        )>,
+    > = items
+        .into_par_iter()
+        .map(|(raw, weights, first_id)| {
+            let t_dec = debug_timing.then(std::time::Instant::now);
+            let payload = decode_tile_payload_pmtiles(&raw, tile_compression)
+                .with_context(|| format!("tile {}", xyz(first_id)))?;
+            let dec_dur = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            let decoded_len = payload.len() as u64;
+            let mut local = Scan {
+                args,
+                key_buf: String::new(),
+                side,
+                layers: BTreeMap::new(),
+                dump: Default::default(),
+                target: None,
+                weights,
+            };
+            let t_acc = debug_timing.then(std::time::Instant::now);
+            local
+                .decode(tile_type, payload, key_set)
+                .with_context(|| format!("tile {}", xyz(first_id)))?;
+            let acc_dur = t_acc.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            Ok((local.layers, decoded_len, dec_dur, acc_dur))
+        })
+        .collect();
+    let mut bytes_decoded = 0u64;
+    let mut decoded_entries = 0u64;
+    let mut decompress_elapsed = std::time::Duration::ZERO;
+    let mut decode_elapsed = std::time::Duration::ZERO;
+    for (layers, decoded_len, dec_dur, acc_dur) in results? {
+        bytes_decoded += decoded_len;
+        decoded_entries += 1;
+        decompress_elapsed += dec_dur;
+        decode_elapsed += acc_dur;
+        merge_layers(dst, layers);
+    }
+    Ok((
+        bytes_decoded,
+        decoded_entries,
+        decompress_elapsed,
+        decode_elapsed,
+    ))
+}
+
 pub fn run(args: Args) -> Result<()> {
     let mut target = None;
     let range = if let Some(spec) = &args.dump {
@@ -115,23 +201,69 @@ pub fn run(args: Args) -> Result<()> {
         );
         let mut decode_elapsed = std::time::Duration::ZERO;
         let mut decoded_entries = 0u64;
-        while let Some((ids, e)) = cursor.next_entry(&range)? {
-            scan.weights.clear();
-            let mut id = ids.start;
-            while id < ids.end {
-                let z = tile_id_to_xyz(id).0;
-                let end = ids.end.min(zoom_start(z + 1));
-                scan.weights.push((z, end - id));
-                id = end;
+        if scan.target.is_some() {
+            while let Some((ids, e)) = cursor.next_entry(&range)? {
+                scan.weights.clear();
+                let mut id = ids.start;
+                while id < ids.end {
+                    let z = tile_id_to_xyz(id).0;
+                    let end = ids.end.min(zoom_start(z + 1));
+                    scan.weights.push((z, end - id));
+                    id = end;
+                }
+                let payload = cursor.payload(&e)?;
+                let t_dec = debug_timing.then(std::time::Instant::now);
+                scan.decode(cursor.header.tile_type, payload, &key_set)
+                    .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
+                if let Some(t_dec) = t_dec {
+                    decode_elapsed += t_dec.elapsed();
+                    decoded_entries += 1;
+                }
             }
-            let payload = cursor.payload(&e)?;
-            let t_dec = debug_timing.then(std::time::Instant::now);
-            scan.decode(cursor.header.tile_type, payload, &key_set)
-                .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
-            if let Some(t_dec) = t_dec {
-                decode_elapsed += t_dec.elapsed();
-                decoded_entries += 1;
+        } else {
+            let mut batch: Vec<(Vec<u8>, Vec<(u8, u64)>, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
+            while let Some((ids, e)) = cursor.next_entry(&range)? {
+                let mut weights = Vec::new();
+                let mut id = ids.start;
+                while id < ids.end {
+                    let z = tile_id_to_xyz(id).0;
+                    let end = ids.end.min(zoom_start(z + 1));
+                    weights.push((z, end - id));
+                    id = end;
+                }
+                let raw = cursor.raw_tile(&e)?;
+                batch.push((raw, weights, ids.start));
+                if batch.len() >= PAR_BATCH_SIZE {
+                    let (bd, de, dec_d, acc_d) = flush_batch(
+                        &mut batch,
+                        cursor.header.tile_type,
+                        cursor.header.tile_compression,
+                        &args,
+                        &key_set,
+                        side,
+                        &mut scan.layers,
+                        debug_timing,
+                    )?;
+                    cursor.timing.bytes_decoded += bd;
+                    cursor.timing.decompress_elapsed += dec_d;
+                    decoded_entries += de;
+                    decode_elapsed += acc_d;
+                }
             }
+            let (bd, de, dec_d, acc_d) = flush_batch(
+                &mut batch,
+                cursor.header.tile_type,
+                cursor.header.tile_compression,
+                &args,
+                &key_set,
+                side,
+                &mut scan.layers,
+                debug_timing,
+            )?;
+            cursor.timing.bytes_decoded += bd;
+            cursor.timing.decompress_elapsed += dec_d;
+            decoded_entries += de;
+            decode_elapsed += acc_d;
         }
         if debug_timing {
             let t = &cursor.timing;

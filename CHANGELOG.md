@@ -8,6 +8,23 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- Check PMTiles and MBTiles structure with `vt-optimizer verify`. Add `--deep` to decompress and decode vector tiles and report the failing XYZ coordinate.
+
+### Changed
+- Stage output files beside the destination and check them before publication. Reject input and output paths that refer to the same file, including hard links. Use a new path for MBTiles output.
+- Reject unsupported `optimize --resume` and `--checkpoint` requests before starting a new job. Remove these flags to run from scratch.
+- Reject MLT-to-MBTiles copies and MBTiles imports that mix gzip and uncompressed tile payloads.
+
+### Fixed
+- Flip the vertical coordinate between TMS and XYZ when converting between MBTiles and PMTiles. Regenerate conversions made with v0.7.0 or earlier from the original archive to correct north–south placement.
+- Preserve metadata across conversions, including nested vector layer descriptions. Write a gzip-compressed PMTiles index and metadata, splitting large indexes into leaf directories.
+- Match PMTiles v3 compression codes to the encoded bytes for uncompressed, gzip and Brotli output.
+- Honor `--drop-empty-tiles` when optimizing MVT in PMTiles. Update zoom bounds and layer descriptions, preserve JSON types and remove stale tile statistics.
+- Preserve all tile runs when copying PMTiles with leaf directories to MBTiles. Earlier versions could write a single incorrect row per leaf. Regenerate affected copies from the original PMTiles archive.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

@@ -110,6 +110,10 @@ pub fn encode_directory(entries: &[Entry]) -> Result<Vec<u8>> {
 
 pub fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
     let n_entries = data.read_usize_varint()?;
+    anyhow::ensure!(
+        n_entries <= data.len() / 4,
+        "directory entry count exceeds available bytes"
+    );
     let mut entries = vec![
         Entry {
             tile_id: 0,
@@ -122,7 +126,9 @@ pub fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
 
     let mut next_tile_id = 0u64;
     for entry in entries.iter_mut() {
-        next_tile_id += data.read_u64_varint()?;
+        next_tile_id = next_tile_id
+            .checked_add(data.read_u64_varint()?)
+            .context("tile ID overflow")?;
         entry.tile_id = next_tile_id;
     }
 
@@ -139,7 +145,9 @@ pub fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
         let offset = data.read_u64_varint()?;
         entry.offset = if offset == 0 {
             let prev = last_entry.as_ref().context("invalid directory entry")?;
-            prev.offset + prev.length as u64
+            prev.offset
+                .checked_add(prev.length as u64)
+                .context("entry offset overflow")?
         } else {
             offset - 1
         };

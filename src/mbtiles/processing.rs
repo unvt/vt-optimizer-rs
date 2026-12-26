@@ -43,6 +43,26 @@ pub fn prune_tile_layers(
     keep_unknown_filters: bool,
     stats: &mut PruneStats,
 ) -> Result<PrunedTile> {
+    prune_recording_layers(
+        payload,
+        zoom,
+        style,
+        keep_layers,
+        apply_filters,
+        keep_unknown_filters,
+        (stats, None),
+    )
+}
+
+pub(crate) fn prune_recording_layers(
+    payload: &[u8],
+    zoom: u8,
+    style: &crate::style::MapboxStyle,
+    keep_layers: &HashSet<String>,
+    apply_filters: bool,
+    keep_unknown_filters: bool,
+    (stats, mut retained): (&mut PruneStats, Option<&mut HashSet<String>>),
+) -> Result<PrunedTile> {
     let reader = Reader::new(payload.to_vec())
         .map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
     let layers = reader
@@ -139,6 +159,9 @@ pub fn prune_tile_layers(
         }
         tile.add_layer(layer_builder)
             .map_err(|err| anyhow::anyhow!("add layer: {err}"))?;
+        if let Some(names) = retained.as_deref_mut() {
+            names.insert(layer.name);
+        }
         kept_layers += 1;
     }
 

@@ -19,7 +19,6 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
-    vec::IntoIter,
 };
 
 #[derive(Serialize)]
@@ -128,8 +127,7 @@ const PAR_BATCH_SIZE: usize = 256;
 struct Cursor {
     file: File,
     header: Header,
-    stack: Vec<IntoIter<Entry>>,
-    previous_end: u64,
+    directory: crate::pmtiles::DirectoryCursor,
     counts: crate::counting::CountOptions,
     pending_layers: Vec<(Vec<u8>, u64, String)>,
     debug_timing: bool,
@@ -163,8 +161,7 @@ impl Cursor {
             Self {
                 file,
                 header: h,
-                stack: vec![root.into_iter()],
-                previous_end: 0,
+                directory: crate::pmtiles::DirectoryCursor::new(root),
                 counts,
                 pending_layers: Vec::with_capacity(PAR_BATCH_SIZE),
                 debug_timing: tracing::enabled!(tracing::Level::DEBUG),
@@ -189,51 +186,15 @@ impl Cursor {
         Ok(Some((ids, entry.length)))
     }
     fn next_entry(&mut self, range: &Range<u64>) -> Result<Option<(Range<u64>, Entry)>> {
-        while let Some(entries) = self.stack.last_mut() {
-            let Some(entry) = entries.next() else {
-                self.stack.pop();
-                continue;
-            };
-            if entry.tile_id >= range.end {
-                break;
+        self.directory.next_entry(range, |entry| {
+            let t_dir = self.debug_timing.then(Instant::now);
+            let leaf = crate::pmtiles::read_leaf(&self.file, &self.header, entry)?;
+            if let Some(t_dir) = t_dir {
+                self.timing.dir_elapsed += t_dir.elapsed();
+                self.timing.dir_reads += 1;
             }
-            if entry.run_length == 0 {
-                if entries
-                    .as_slice()
-                    .first()
-                    .is_some_and(|e| e.tile_id <= range.start)
-                {
-                    continue;
-                }
-                ensure!(self.stack.len() < 4, "invalid PMTiles directory depth");
-                let offset = self
-                    .header
-                    .leaf_offset
-                    .checked_add(entry.offset)
-                    .context("leaf offset overflow")?;
-                let t_dir = self.debug_timing.then(Instant::now);
-                let leaf =
-                    read_directory_section(&self.file, &self.header, offset, entry.length.into())?;
-                if let Some(t_dir) = t_dir {
-                    self.timing.dir_elapsed += t_dir.elapsed();
-                    self.timing.dir_reads += 1;
-                }
-                self.stack.push(leaf.into_iter());
-                continue;
-            }
-            let end = entry.tile_id + u64::from(entry.run_length);
-            ensure!(
-                entry.tile_id >= self.previous_end && end <= zoom_start(32),
-                "invalid PMTiles tile range"
-            );
-            self.previous_end = end;
-            let ids = entry.tile_id.max(range.start)..end.min(range.end);
-            if ids.is_empty() {
-                continue;
-            }
-            return Ok(Some((ids, entry)));
-        }
-        Ok(None)
+            Ok(leaf)
+        })
     }
     fn raw_tile(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let h = &self.header;

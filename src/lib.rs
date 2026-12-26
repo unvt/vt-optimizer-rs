@@ -1,3 +1,4 @@
+mod archive_output;
 pub mod cli;
 pub mod compare;
 pub mod counting;
@@ -6,3 +7,4 @@ pub mod mbtiles;
 pub mod output;
 pub mod pmtiles;
 pub mod style;
+pub mod verify;

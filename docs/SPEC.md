@@ -88,6 +88,8 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.2 PMTiles（v3）
 
+出力の内部圧縮とタイル圧縮は 1（非圧縮）、2（gzip）、3（Brotli）を共通で使用する。旧版の誤った圧縮番号は読み込み時に限り互換処理する。MBTiles からの変換で gzip と非圧縮が混在する場合はエラーとする。
+
 * 入力/出力とも **PMTiles v3** を基本対象とする。
 * PMTiles は「単一ファイルのタイルアーカイブ」で、一般にリモート Range を想定した設計だが、本仕様では **ローカルファイルとして読み書き** する。
 * PMTiles は **read-only 形式**であり、原則「in-place 更新」ではなく「再生成」になる。

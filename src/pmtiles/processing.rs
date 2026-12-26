@@ -1,8 +1,8 @@
 use crate::counting::CountOptions;
 use crate::mbtiles::{
     HistogramBucket, InspectOptions, LayerSummary, MbtilesReport, MbtilesZoomStats, PruneStats,
-    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, encode_tile_payload,
-    prune_tile_layers, simplify_tile_payload,
+    TileCoord, TileListOptions, TileSort, TileSummary, TopTile, ZoomHistogram, prune_tile_layers,
+    simplify_tile_payload,
 };
 use crate::pmtiles::{
     LayerAccum, StatAccum,
@@ -242,15 +242,15 @@ pub fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<
 
 pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Vec<u8>> {
     match internal_compression {
-        0 => Ok(data.to_vec()),
-        1 => {
+        0 | 1 => Ok(data.to_vec()),
+        2 => {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder
                 .write_all(data)
                 .context("encode gzip internal data")?;
             encoder.finish().context("finish gzip internal data")
         }
-        2 => {
+        3 => {
             let mut compressed = Vec::new();
             {
                 let mut writer = CompressorWriter::new(&mut compressed, 4096, 5, 22);
@@ -260,7 +260,7 @@ pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Ve
             }
             Ok(compressed)
         }
-        other => anyhow::bail!("unsupported PMTiles internal compression: {other}"),
+        other => anyhow::bail!("unsupported PMTiles compression: {other}"),
     }
 }
 
@@ -289,19 +289,7 @@ pub fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<
 }
 
 pub fn encode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
-    match tile_compression {
-        0 => Ok(data.to_vec()),
-        1 => encode_tile_payload(data, true),
-        2 => {
-            let mut compressed = Vec::new();
-            {
-                let mut writer = CompressorWriter::new(&mut compressed, 4096, 5, 22);
-                writer.write_all(data).context("encode brotli tile data")?;
-            }
-            Ok(compressed)
-        }
-        other => anyhow::bail!("unsupported PMTiles tile compression: {other}"),
-    }
+    encode_internal_bytes(data, tile_compression)
 }
 
 pub fn read_directory_section(
@@ -1643,7 +1631,7 @@ pub fn simplify_pmtiles_tile(
         let encoded = if filtered == payload {
             data
         } else {
-            super::optimize_mlt::compress(&filtered, header.tile_compression)?
+            encode_tile_payload_pmtiles(&filtered, header.tile_compression)?
         };
         let entry = Entry {
             tile_id: target_id,
@@ -1771,14 +1759,14 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
         if max_zoom == u8::MIN { 0 } else { max_zoom },
     );
 
-    if let Some((_, first_data)) = tiles.first() {
-        if first_data.starts_with(&[0x1f, 0x8b]) {
-            header.tile_compression = 1;
-        } else {
-            header.tile_compression = 0;
-        }
-    }
-    header.internal_compression = 0;
+    let gzip = |bytes: &[u8]| bytes.starts_with(&[0x1f, 0x8b]);
+    let compressed = tiles.first().is_some_and(|(_, data)| gzip(data));
+    anyhow::ensure!(
+        tiles.iter().all(|(_, data)| gzip(data) == compressed),
+        "mixed gzip and uncompressed tiles"
+    );
+    header.tile_compression = if compressed { 2 } else { 1 };
+    header.internal_compression = 1;
 
     let file = File::create(output)
         .with_context(|| format!("failed to create output pmtiles: {}", output.display()))?;

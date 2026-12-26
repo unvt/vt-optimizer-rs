@@ -53,6 +53,8 @@ pub struct Cli {
 pub enum Command {
     /// Compare PMTiles coverage, stored tile sizes and optional layer statistics.
     Compare(CompareArgs),
+    /// Group features by layer, zoom and selected property values in one or two PMTiles archives.
+    LayerStats(crate::compare::layer_stats::Args),
     Inspect(InspectArgs),
     Optimize(OptimizeArgs),
     Simplify(SimplifyArgs),

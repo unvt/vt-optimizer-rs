@@ -1,7 +1,7 @@
 # vt-optimizer-rs
 
 A Rust CLI for inspecting, comparing, and optimizing vector tiles.
-Use [`inspect`](#inspect), [`compare`](#compare), [`optimize`](#optimize) and [`simplify`](#simplify) with PMTiles v3 archives
+Use [`inspect`](#inspect), [`compare`](#compare), [`layer-stats`](#layer-stats), [`optimize`](#optimize) and [`simplify`](#simplify) with PMTiles v3 archives
 containing **Mapbox Vector Tiles (MVT)** or **MapLibre Tiles (MLT)**.
 You can also inspect and optimize MVT in MBTiles.
 
@@ -142,6 +142,45 @@ JSON adds `part_count` and `line_length_px` to `inspect` rows in `file_layers`
 when requested. In `compare`, look for `parts_a`, `parts_b`,
 `line_length_px_a` and `line_length_px_b` under `layers`. The options affect
 layer statistics only. Tile coverage and stored byte counts stay unchanged.
+
+### Layer stats
+
+Use `layer-stats` to find which zooms or classes account for differences
+between two tile generators. It accepts one or two PMTiles v3 archives
+(MVT or MLT) and streams tile runs in directory order. With two inputs,
+the table shows A, B and A/B. A dash means B is zero.
+
+```bash
+vt-optimizer layer-stats a.pmtiles --keys class,subclass
+vt-optimizer layer-stats a.pmtiles b.pmtiles --zoom 12 --keys kind --parts
+vt-optimizer layer-stats a.pmtiles b.pmtiles --length --report-format json
+vt-optimizer layer-stats a.pmtiles b.pmtiles --area
+vt-optimizer layer-stats a.pmtiles b.pmtiles --dump 14/14554/6449/buildings --keys kind,height
+```
+
+Each layer has a total, one row per zoom and one row per selected
+`key=value` across the selected zooms. Keys are independent, so one feature
+can contribute to several rows. Run `layer-stats --help` for the default keys.
+Use low-cardinality keys for large archives since each distinct value takes memory.
+
+Like [Cosmotiler's layer_stats](https://github.com/yuiseki/cosmotiler/blob/main/examples/layer_stats.rs),
+the default counts features using the in-tile test above. Use `--with-buffer`
+to include the full stored geometry. Select at most one alternative measure.
+
+- `--parts` counts individual points, lines and polygons.
+- `--length` sums line lengths in pixels. Segment midpoints are truncated
+  toward zero in tile coordinates before testing membership.
+- `--area` sums polygon areas in square pixels, clipping rings to the tile
+  unless buffers are included and subtracting holes.
+
+Both measurements use a 256-pixel tile and round per feature.
+`--dump` lists selected attributes and each part's point count, length
+and endpoints normalized to extent 4096. It includes buffers and uses
+exterior rings for polygons.
+
+JSON reports map layer names to `total`, `by_zoom` and `by_value`. Each
+measurement is an `[A, B]` pair with zero for an absent input or row.
+Dump JSON contains two feature arrays in input order.
 
 ### Optimize
 

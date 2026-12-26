@@ -1,4 +1,5 @@
 //! Merge ordered PMTiles directories without materializing an archive-wide XYZ index.
+pub mod layer_stats;
 use crate::{
     cli::CompareArgs,
     mbtiles::parse_tile_spec,
@@ -156,6 +157,16 @@ impl Cursor {
         layers: &mut Option<BTreeMap<String, Layer>>,
         is_a: bool,
     ) -> Result<Option<(Range<u64>, u32)>> {
+        let Some((ids, entry)) = self.next_entry(range)? else {
+            return Ok(None);
+        };
+        if let Some(map) = layers {
+            self.add_layers(&entry, ids.end - ids.start, map, is_a)
+                .with_context(|| format!("decode tile {}", xyz(ids.start)))?;
+        }
+        Ok(Some((ids, entry.length)))
+    }
+    fn next_entry(&mut self, range: &Range<u64>) -> Result<Option<(Range<u64>, Entry)>> {
         while let Some(entries) = self.stack.last_mut() {
             let Some(entry) = entries.next() else {
                 self.stack.pop();
@@ -193,21 +204,11 @@ impl Cursor {
             if ids.is_empty() {
                 continue;
             }
-            if let Some(map) = layers {
-                self.add_layers(&entry, ids.end - ids.start, map, is_a)
-                    .with_context(|| format!("decode tile {}", xyz(ids.start)))?;
-            }
-            return Ok(Some((ids, entry.length)));
+            return Ok(Some((ids, entry)));
         }
         Ok(None)
     }
-    fn add_layers(
-        &mut self,
-        e: &Entry,
-        n: u64,
-        map: &mut BTreeMap<String, Layer>,
-        is_a: bool,
-    ) -> Result<()> {
+    fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let h = &self.header;
         ensure!(
             matches!(h.tile_type, 0 | 1 | 6),
@@ -220,7 +221,17 @@ impl Cursor {
         self.file.seek(SeekFrom::Start(offset))?;
         let mut data = vec![0; e.length as usize];
         self.file.read_exact(&mut data)?;
-        let payload = decode_tile_payload_pmtiles(&data, h.tile_compression)?;
+        decode_tile_payload_pmtiles(&data, h.tile_compression)
+    }
+    fn add_layers(
+        &mut self,
+        e: &Entry,
+        n: u64,
+        map: &mut BTreeMap<String, Layer>,
+        is_a: bool,
+    ) -> Result<()> {
+        let payload = self.payload(e)?;
+        let h = &self.header;
         let mut tile = BTreeMap::new();
         accumulate_layers(&mut tile, h.tile_type, payload, n, self.counts)?;
         for (name, stats) in tile {

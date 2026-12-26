@@ -8,6 +8,9 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+- Group MVT and MLT features by layer, zoom and property value with `layer-stats`. Compare counts, parts, line lengths or polygon areas and dump individual tile layers.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

@@ -3,13 +3,18 @@ use super::{Cursor, xyz, zoom_start};
 use crate::{
     counting::CountOptions,
     mbtiles::{format_property_value, parse_tile_spec},
-    pmtiles::{mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
+    pmtiles::{decode_tile_payload_pmtiles, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
 };
 use anyhow::{Context, Result, ensure};
 use geo_types::{CoordNum, Geometry as G, LineString, Polygon};
 use mlt_core::{Decoder, LendingIterator, ParsedLayer, Parser};
+use rayon::prelude::*;
 use serde::Serialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+    path::PathBuf,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -65,11 +70,112 @@ struct Part {
 
 struct Scan<'a> {
     args: &'a Args,
+    key_buf: String,
     side: usize,
     layers: BTreeMap<String, Layer>,
     dump: [Vec<Feature>; 2],
     target: Option<&'a str>,
     weights: Vec<(u8, u64)>,
+}
+
+const PAR_BATCH_SIZE: usize = 256;
+
+fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>) {
+    for (name, layer) in src {
+        let out = dst.entry(name).or_default();
+        out.total[0] += layer.total[0];
+        out.total[1] += layer.total[1];
+        for (z, n) in layer.by_zoom {
+            let e = out.by_zoom.entry(z).or_default();
+            e[0] += n[0];
+            e[1] += n[1];
+        }
+        for (v, n) in layer.by_value {
+            let e = out.by_value.entry(v).or_default();
+            e[0] += n[0];
+            e[1] += n[1];
+        }
+    }
+}
+
+struct BatchItem {
+    raw: Vec<u8>,
+    weights: Vec<(u8, u64)>,
+    first_id: u64,
+}
+
+struct BatchContext<'a> {
+    tile_type: u8,
+    tile_compression: u8,
+    args: &'a Args,
+    key_set: &'a HashSet<&'a str>,
+    side: usize,
+    debug_timing: bool,
+}
+
+struct DecodedBatchTile {
+    layers: BTreeMap<String, Layer>,
+    decoded_len: u64,
+    decompress: std::time::Duration,
+    decode: std::time::Duration,
+}
+
+#[derive(Default)]
+struct BatchTiming {
+    bytes_decoded: u64,
+    decoded_entries: u64,
+    decompress: std::time::Duration,
+    decode: std::time::Duration,
+}
+
+fn flush_batch(
+    batch: &mut Vec<BatchItem>,
+    ctx: &BatchContext<'_>,
+    dst: &mut BTreeMap<String, Layer>,
+) -> Result<BatchTiming> {
+    if batch.is_empty() {
+        return Ok(BatchTiming::default());
+    }
+    let items = std::mem::take(batch);
+    let results: Result<Vec<DecodedBatchTile>> = items
+        .into_par_iter()
+        .map(|item| {
+            let t_dec = ctx.debug_timing.then(std::time::Instant::now);
+            let payload = decode_tile_payload_pmtiles(&item.raw, ctx.tile_compression)
+                .with_context(|| format!("tile {}", xyz(item.first_id)))?;
+            let decompress = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            let decoded_len = payload.len() as u64;
+            let mut local = Scan {
+                args: ctx.args,
+                key_buf: String::new(),
+                side: ctx.side,
+                layers: BTreeMap::new(),
+                dump: Default::default(),
+                target: None,
+                weights: item.weights,
+            };
+            let t_acc = ctx.debug_timing.then(std::time::Instant::now);
+            local
+                .decode(ctx.tile_type, payload, ctx.key_set)
+                .with_context(|| format!("tile {}", xyz(item.first_id)))?;
+            let decode = t_acc.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            Ok(DecodedBatchTile {
+                layers: local.layers,
+                decoded_len,
+                decompress,
+                decode,
+            })
+        })
+        .collect();
+    let mut timing = BatchTiming::default();
+    for tile in results? {
+        timing.bytes_decoded += tile.decoded_len;
+        timing.decoded_entries += 1;
+        timing.decompress += tile.decompress;
+        timing.decode += tile.decode;
+        merge_layers(dst, tile.layers);
+    }
+    Ok(timing)
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -89,14 +195,18 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         0..zoom_start(32)
     };
+    let key_set: HashSet<&str> = args.keys.iter().map(String::as_str).collect();
     let mut scan = Scan {
         args: &args,
+        key_buf: String::new(),
         side: 0,
         layers: BTreeMap::new(),
         dump: Default::default(),
         target,
         weights: vec![],
     };
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = std::time::Instant::now();
     for (side, path) in std::iter::once(&args.a).chain(args.b.as_ref()).enumerate() {
         scan.side = side;
         let (mut cursor, _) = Cursor::open(path, Default::default())?;
@@ -104,30 +214,97 @@ pub fn run(args: Args) -> Result<()> {
             matches!(cursor.header.tile_type, 0 | 1 | 6),
             "expected MVT or MLT"
         );
-        while let Some((ids, e)) = cursor.next_entry(&range)? {
-            scan.weights.clear();
-            let mut id = ids.start;
-            while id < ids.end {
-                let z = tile_id_to_xyz(id).0;
-                let end = ids.end.min(zoom_start(z + 1));
-                scan.weights.push((z, end - id));
-                id = end;
+        let mut decode_elapsed = std::time::Duration::ZERO;
+        let mut decoded_entries = 0u64;
+        if scan.target.is_some() {
+            while let Some((ids, e)) = cursor.next_entry(&range)? {
+                scan.weights.clear();
+                let mut id = ids.start;
+                while id < ids.end {
+                    let z = tile_id_to_xyz(id).0;
+                    let end = ids.end.min(zoom_start(z + 1));
+                    scan.weights.push((z, end - id));
+                    id = end;
+                }
+                let payload = cursor.payload(&e)?;
+                let t_dec = debug_timing.then(std::time::Instant::now);
+                scan.decode(cursor.header.tile_type, payload, &key_set)
+                    .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
+                if let Some(t_dec) = t_dec {
+                    decode_elapsed += t_dec.elapsed();
+                    decoded_entries += 1;
+                }
             }
-            let payload = cursor.payload(&e)?;
-            scan.decode(cursor.header.tile_type, payload)
-                .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
+        } else {
+            let ctx = BatchContext {
+                tile_type: cursor.header.tile_type,
+                tile_compression: cursor.header.tile_compression,
+                args: &args,
+                key_set: &key_set,
+                side,
+                debug_timing,
+            };
+            let mut batch: Vec<BatchItem> = Vec::with_capacity(PAR_BATCH_SIZE);
+            while let Some((ids, e)) = cursor.next_entry(&range)? {
+                let mut weights = Vec::new();
+                let mut id = ids.start;
+                while id < ids.end {
+                    let z = tile_id_to_xyz(id).0;
+                    let end = ids.end.min(zoom_start(z + 1));
+                    weights.push((z, end - id));
+                    id = end;
+                }
+                let raw = cursor.raw_tile(&e)?;
+                batch.push(BatchItem {
+                    raw,
+                    weights,
+                    first_id: ids.start,
+                });
+                if batch.len() >= PAR_BATCH_SIZE {
+                    let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+                    cursor.timing.bytes_decoded += bt.bytes_decoded;
+                    cursor.timing.decompress_elapsed += bt.decompress;
+                    decoded_entries += bt.decoded_entries;
+                    decode_elapsed += bt.decode;
+                }
+            }
+            let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+            cursor.timing.bytes_decoded += bt.bytes_decoded;
+            cursor.timing.decompress_elapsed += bt.decompress;
+            decoded_entries += bt.decoded_entries;
+            decode_elapsed += bt.decode;
         }
+        if debug_timing {
+            let t = &cursor.timing;
+            tracing::debug!(
+                side = if side == 0 { "A" } else { "B" },
+                dir_reads = t.dir_reads,
+                dir_ms = t.dir_elapsed.as_secs_f64() * 1000.0,
+                decoded_entries,
+                bytes_read = t.bytes_read,
+                bytes_decoded = t.bytes_decoded,
+                io_ms = t.io_elapsed.as_secs_f64() * 1000.0,
+                decompress_ms = t.decompress_elapsed.as_secs_f64() * 1000.0,
+                decode_accum_ms = decode_elapsed.as_secs_f64() * 1000.0,
+                "layer-stats cursor timing"
+            );
+        }
+    }
+    if debug_timing {
+        tracing::debug!(
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "layer-stats total timing"
+        );
     }
     scan.print()
 }
 
 impl Scan<'_> {
-    fn decode(&mut self, kind: u8, data: Vec<u8>) -> Result<()> {
-        let keys = &self.args.keys;
+    fn decode(&mut self, kind: u8, data: Vec<u8>, key_set: &HashSet<&str>) -> Result<()> {
         if kind == 6 {
-            let mut decoder = Decoder::default();
+            let mut mlt_decoder = Decoder::default();
             for raw in Parser::default().parse_layers(&data)? {
-                let ParsedLayer::Tag01(layer) = raw.decode_all(&mut decoder)? else {
+                let ParsedLayer::Tag01(layer) = raw.decode_all(&mut mlt_decoder)? else {
                     anyhow::bail!("unsupported MLT layer tag")
                 };
                 if self.target.is_some_and(|t| t != layer.name()) {
@@ -137,8 +314,11 @@ impl Scan<'_> {
                 while let Some(f) = features.next() {
                     let f = f?;
                     let attrs = f.iter_properties().filter_map(|c| {
-                        let name = c.name().to_string();
-                        keys.contains(&name).then(|| (name, value_text(c.value())))
+                        let name = c.name();
+                        key_set
+                            .iter()
+                            .find(|&&k| name == k)
+                            .map(|&k| (k.to_owned(), value_text(c.value())))
                     });
                     self.record(layer.name(), layer.extent().get(), f.geometry(), attrs)?;
                 }
@@ -160,7 +340,7 @@ impl Scan<'_> {
                         .properties
                         .into_iter()
                         .flatten()
-                        .filter(|(k, _)| keys.contains(k))
+                        .filter(|(k, _)| key_set.contains(k.as_str()))
                         .map(|(k, v)| (k, format_property_value(&v)));
                     self.record(&layer.name, layer.extent, &f.geometry, attrs)?;
                 }
@@ -223,7 +403,17 @@ impl Scan<'_> {
         }
         l.total[self.side] += total;
         for (k, v) in attrs {
-            l.by_value.entry(format!("{k}={v}")).or_default()[self.side] += total;
+            self.key_buf.clear();
+            let _ = write!(self.key_buf, "{k}={v}");
+            if let Some(counts) = l.by_value.get_mut(&self.key_buf) {
+                counts[self.side] += total;
+            } else {
+                l.by_value.insert(self.key_buf.clone(), {
+                    let mut c = [0u64; 2];
+                    c[self.side] = total;
+                    c
+                });
+            }
         }
         Ok(())
     }

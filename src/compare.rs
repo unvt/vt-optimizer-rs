@@ -4,11 +4,12 @@ use crate::{
     cli::CompareArgs,
     mbtiles::parse_tile_spec,
     pmtiles::{
-        Entry, Header, accumulate_layers, decode_tile_payload_pmtiles, read_directory_section,
-        read_header, tile_id_from_xyz, tile_id_to_xyz,
+        Entry, Header, LayerAccum, accumulate_layers_with_options, decode_tile_payload_pmtiles,
+        read_directory_section, read_header, tile_id_from_xyz, tile_id_to_xyz,
     },
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     cmp::Reverse,
@@ -17,6 +18,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
     vec::IntoIter,
 };
 
@@ -108,12 +110,30 @@ fn selection(args: &CompareArgs) -> Result<Range<u64>> {
     }
 }
 
+#[derive(Default)]
+struct CursorTiming {
+    dir_reads: u64,
+    dir_elapsed: Duration,
+    decoded_entries: u64,
+    bytes_read: u64,
+    bytes_decoded: u64,
+    io_elapsed: Duration,
+    decompress_elapsed: Duration,
+    decode_elapsed: Duration,
+    merge_elapsed: Duration,
+}
+
+const PAR_BATCH_SIZE: usize = 256;
+
 struct Cursor {
     file: File,
     header: Header,
     stack: Vec<IntoIter<Entry>>,
     previous_end: u64,
     counts: crate::counting::CountOptions,
+    pending_layers: Vec<(Vec<u8>, u64, String)>,
+    debug_timing: bool,
+    timing: CursorTiming,
 }
 impl Cursor {
     fn open(path: &Path, counts: crate::counting::CountOptions) -> Result<(Self, Archive)> {
@@ -146,6 +166,9 @@ impl Cursor {
                 stack: vec![root.into_iter()],
                 previous_end: 0,
                 counts,
+                pending_layers: Vec::with_capacity(PAR_BATCH_SIZE),
+                debug_timing: tracing::enabled!(tracing::Level::DEBUG),
+                timing: CursorTiming::default(),
             },
             info,
         ))
@@ -161,8 +184,7 @@ impl Cursor {
             return Ok(None);
         };
         if let Some(map) = layers {
-            self.add_layers(&entry, ids.end - ids.start, map, is_a)
-                .with_context(|| format!("decode tile {}", xyz(ids.start)))?;
+            self.queue_layers(&entry, ids.end - ids.start, ids.start, map, is_a)?;
         }
         Ok(Some((ids, entry.length)))
     }
@@ -189,8 +211,13 @@ impl Cursor {
                     .leaf_offset
                     .checked_add(entry.offset)
                     .context("leaf offset overflow")?;
+                let t_dir = self.debug_timing.then(Instant::now);
                 let leaf =
                     read_directory_section(&self.file, &self.header, offset, entry.length.into())?;
+                if let Some(t_dir) = t_dir {
+                    self.timing.dir_elapsed += t_dir.elapsed();
+                    self.timing.dir_reads += 1;
+                }
                 self.stack.push(leaf.into_iter());
                 continue;
             }
@@ -208,7 +235,7 @@ impl Cursor {
         }
         Ok(None)
     }
-    fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
+    fn raw_tile(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let h = &self.header;
         ensure!(
             matches!(h.tile_type, 0 | 1 | 6),
@@ -218,41 +245,114 @@ impl Cursor {
             .data_offset
             .checked_add(e.offset)
             .context("tile offset overflow")?;
+        let t_io = self.debug_timing.then(Instant::now);
         self.file.seek(SeekFrom::Start(offset))?;
         let mut data = vec![0; e.length as usize];
         self.file.read_exact(&mut data)?;
-        decode_tile_payload_pmtiles(&data, h.tile_compression)
+        if let Some(t_io) = t_io {
+            self.timing.io_elapsed += t_io.elapsed();
+            self.timing.bytes_read += data.len() as u64;
+        }
+        Ok(data)
     }
-    fn add_layers(
+    fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
+        let data = self.raw_tile(e)?;
+        let t_dec = self.debug_timing.then(Instant::now);
+        let payload = decode_tile_payload_pmtiles(&data, self.header.tile_compression)?;
+        if let Some(t_dec) = t_dec {
+            self.timing.decompress_elapsed += t_dec.elapsed();
+            self.timing.bytes_decoded += payload.len() as u64;
+        }
+        Ok(payload)
+    }
+    fn queue_layers(
         &mut self,
         e: &Entry,
         n: u64,
+        first_id: u64,
         map: &mut BTreeMap<String, Layer>,
         is_a: bool,
     ) -> Result<()> {
-        let payload = self.payload(e)?;
-        let h = &self.header;
-        let mut tile = BTreeMap::new();
-        accumulate_layers(&mut tile, h.tile_type, payload, n, self.counts)?;
-        for (name, stats) in tile {
-            let l = map.entry(name).or_default();
-            if self.counts.parts {
-                let a = l.parts_a.get_or_insert(0);
-                let b = l.parts_b.get_or_insert(0);
-                *(if is_a { a } else { b }) += stats.part_count;
+        let data = self.raw_tile(e)?;
+        let label = if self.debug_timing {
+            xyz(first_id)
+        } else {
+            String::new()
+        };
+        self.pending_layers.push((data, n, label));
+        if self.pending_layers.len() >= PAR_BATCH_SIZE {
+            self.flush_layers(map, is_a)?;
+        }
+        Ok(())
+    }
+    fn flush_layers(&mut self, map: &mut BTreeMap<String, Layer>, is_a: bool) -> Result<()> {
+        if self.pending_layers.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(&mut self.pending_layers);
+        let tile_type = self.header.tile_type;
+        let tile_compression = self.header.tile_compression;
+        let counts = self.counts;
+        let debug_timing = self.debug_timing;
+        struct DecodedTile {
+            layers: BTreeMap<String, LayerAccum>,
+            decoded_len: u64,
+            decompress: Duration,
+            decode: Duration,
+        }
+        let results: Result<Vec<DecodedTile>> = items
+            .into_par_iter()
+            .map(|(data, n, label)| {
+                let t_dec = debug_timing.then(Instant::now);
+                let payload = decode_tile_payload_pmtiles(&data, tile_compression)
+                    .with_context(|| format!("decode tile {label}"))?;
+                let decompress = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
+                let decoded_len = payload.len() as u64;
+                let mut layers = BTreeMap::new();
+                let t_acc = debug_timing.then(Instant::now);
+                accumulate_layers_with_options(&mut layers, tile_type, payload, n, counts, false)
+                    .with_context(|| format!("decode tile {label}"))?;
+                let decode = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
+                Ok(DecodedTile {
+                    layers,
+                    decoded_len,
+                    decompress,
+                    decode,
+                })
+            })
+            .collect();
+        let results = results?;
+        let t_merge = debug_timing.then(Instant::now);
+        for tile in results {
+            if debug_timing {
+                self.timing.bytes_decoded += tile.decoded_len;
+                self.timing.decompress_elapsed += tile.decompress;
+                self.timing.decode_elapsed += tile.decode;
+                self.timing.decoded_entries += 1;
             }
-            if self.counts.length {
-                let a = l.line_length_px_a.get_or_insert(0.);
-                let b = l.line_length_px_b.get_or_insert(0.);
-                *(if is_a { a } else { b }) += stats.line_length_px;
+            for (name, stats) in tile.layers {
+                let l = map.entry(name).or_default();
+                if counts.parts {
+                    let a = l.parts_a.get_or_insert(0);
+                    let b = l.parts_b.get_or_insert(0);
+                    *(if is_a { a } else { b }) += stats.part_count;
+                }
+                if counts.length {
+                    let a = l.line_length_px_a.get_or_insert(0.);
+                    let b = l.line_length_px_b.get_or_insert(0.);
+                    *(if is_a { a } else { b }) += stats.line_length_px;
+                }
+                if is_a {
+                    l.features_a += stats.feature_count;
+                    l.vertices_a += stats.vertex_count;
+                } else {
+                    l.features_b += stats.feature_count;
+                    l.vertices_b += stats.vertex_count;
+                }
             }
-            if is_a {
-                l.features_a += stats.feature_count;
-                l.vertices_a += stats.vertex_count;
-            } else {
-                l.features_b += stats.feature_count;
-                l.vertices_b += stats.vertex_count;
-            }
+        }
+        if let Some(t_merge) = t_merge {
+            self.timing.merge_elapsed += t_merge.elapsed();
         }
         Ok(())
     }
@@ -264,6 +364,8 @@ fn xyz(id: u64) -> String {
 }
 
 fn compare(args: &CompareArgs) -> Result<Report> {
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = Instant::now();
     let selection = selection(args)?;
     let (mut left, a) =
         Cursor::open(&args.a, args.counts).with_context(|| format!("open {}", args.a.display()))?;
@@ -345,6 +447,10 @@ fn compare(args: &CompareArgs) -> Result<Report> {
             }
         }
     }
+    if let Some(map) = &mut report.layers {
+        left.flush_layers(map, true).context("read A")?;
+        right.flush_layers(map, false).context("read B")?;
+    }
     report.largest_changes = largest
         .into_sorted_vec()
         .into_iter()
@@ -355,6 +461,28 @@ fn compare(args: &CompareArgs) -> Result<Report> {
             delta_bytes: i64::from(y) - i64::from(x),
         })
         .collect();
+    if debug_timing {
+        for (side, cursor) in [("A", &left), ("B", &right)] {
+            let t = &cursor.timing;
+            tracing::debug!(
+                side,
+                dir_reads = t.dir_reads,
+                dir_ms = t.dir_elapsed.as_secs_f64() * 1000.0,
+                decoded_entries = t.decoded_entries,
+                bytes_read = t.bytes_read,
+                bytes_decoded = t.bytes_decoded,
+                io_ms = t.io_elapsed.as_secs_f64() * 1000.0,
+                decompress_ms = t.decompress_elapsed.as_secs_f64() * 1000.0,
+                decode_accum_ms = t.decode_elapsed.as_secs_f64() * 1000.0,
+                merge_ms = t.merge_elapsed.as_secs_f64() * 1000.0,
+                "compare cursor timing"
+            );
+        }
+        tracing::debug!(
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "compare total timing"
+        );
+    }
     Ok(report)
 }
 

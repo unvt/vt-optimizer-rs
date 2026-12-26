@@ -1885,6 +1885,10 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let file = File::open(input)
         .with_context(|| format!("failed to open input pmtiles: {}", input.display()))?;
     let header = read_header(&file).context("read header")?;
+    anyhow::ensure!(
+        header.tile_type != TILE_TYPE_MLT,
+        "MLT is supported in PMTiles only. Cannot copy MLT to MBTiles."
+    );
 
     let mut file = file;
     let root = read_directory_section(&file, &header, header.root_offset, header.root_length)?;

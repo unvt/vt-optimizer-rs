@@ -45,7 +45,7 @@ fn metadata(
     encode_internal_bytes(&serde_json::to_vec(&json)?, h.internal_compression)
 }
 
-fn directories(entries: &[Entry], compression: u8) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(super) fn directories(entries: &[Entry], compression: u8) -> Result<(Vec<u8>, Vec<u8>)> {
     const MAX_ROOT: usize = 16384 - HEADER_SIZE;
     let encode =
         |entries: &[Entry]| encode_internal_bytes(&encode_directory(entries)?, compression);

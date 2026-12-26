@@ -9,7 +9,11 @@ use anyhow::{Context, Result, ensure};
 use geo_types::{CoordNum, Geometry as G, LineString, Polygon};
 use mlt_core::{Decoder, LendingIterator, ParsedLayer, Parser};
 use serde::Serialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+    path::PathBuf,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -65,6 +69,7 @@ struct Part {
 
 struct Scan<'a> {
     args: &'a Args,
+    key_buf: String,
     side: usize,
     layers: BTreeMap<String, Layer>,
     dump: [Vec<Feature>; 2],
@@ -89,8 +94,10 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         0..zoom_start(32)
     };
+    let key_set: HashSet<&str> = args.keys.iter().map(String::as_str).collect();
     let mut scan = Scan {
         args: &args,
+        key_buf: String::new(),
         side: 0,
         layers: BTreeMap::new(),
         dump: Default::default(),
@@ -119,7 +126,7 @@ pub fn run(args: Args) -> Result<()> {
             }
             let payload = cursor.payload(&e)?;
             let t_dec = debug_timing.then(std::time::Instant::now);
-            scan.decode(cursor.header.tile_type, payload)
+            scan.decode(cursor.header.tile_type, payload, &key_set)
                 .with_context(|| format!("{} tile {}", path.display(), xyz(ids.start)))?;
             if let Some(t_dec) = t_dec {
                 decode_elapsed += t_dec.elapsed();
@@ -152,12 +159,11 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 impl Scan<'_> {
-    fn decode(&mut self, kind: u8, data: Vec<u8>) -> Result<()> {
-        let keys = &self.args.keys;
+    fn decode(&mut self, kind: u8, data: Vec<u8>, key_set: &HashSet<&str>) -> Result<()> {
         if kind == 6 {
-            let mut decoder = Decoder::default();
+            let mut mlt_decoder = Decoder::default();
             for raw in Parser::default().parse_layers(&data)? {
-                let ParsedLayer::Tag01(layer) = raw.decode_all(&mut decoder)? else {
+                let ParsedLayer::Tag01(layer) = raw.decode_all(&mut mlt_decoder)? else {
                     anyhow::bail!("unsupported MLT layer tag")
                 };
                 if self.target.is_some_and(|t| t != layer.name()) {
@@ -167,8 +173,11 @@ impl Scan<'_> {
                 while let Some(f) = features.next() {
                     let f = f?;
                     let attrs = f.iter_properties().filter_map(|c| {
-                        let name = c.name().to_string();
-                        keys.contains(&name).then(|| (name, value_text(c.value())))
+                        let name = c.name();
+                        key_set
+                            .iter()
+                            .find(|&&k| name == k)
+                            .map(|&k| (k.to_owned(), value_text(c.value())))
                     });
                     self.record(layer.name(), layer.extent().get(), f.geometry(), attrs)?;
                 }
@@ -190,7 +199,7 @@ impl Scan<'_> {
                         .properties
                         .into_iter()
                         .flatten()
-                        .filter(|(k, _)| keys.contains(k))
+                        .filter(|(k, _)| key_set.contains(k.as_str()))
                         .map(|(k, v)| (k, format_property_value(&v)));
                     self.record(&layer.name, layer.extent, &f.geometry, attrs)?;
                 }
@@ -253,7 +262,17 @@ impl Scan<'_> {
         }
         l.total[self.side] += total;
         for (k, v) in attrs {
-            l.by_value.entry(format!("{k}={v}")).or_default()[self.side] += total;
+            self.key_buf.clear();
+            let _ = write!(self.key_buf, "{k}={v}");
+            if let Some(counts) = l.by_value.get_mut(&self.key_buf) {
+                counts[self.side] += total;
+            } else {
+                l.by_value.insert(self.key_buf.clone(), {
+                    let mut c = [0u64; 2];
+                    c[self.side] = total;
+                    c
+                });
+            }
         }
         Ok(())
     }

@@ -769,10 +769,22 @@ pub(crate) fn accumulate_layers(
     selected: u64,
     counts: CountOptions,
 ) -> Result<()> {
+    accumulate_layers_with_options(map, tile_type, payload, selected, counts, true)
+}
+
+pub(crate) fn accumulate_layers_with_options(
+    map: &mut BTreeMap<String, LayerAccum>,
+    tile_type: u8,
+    payload: Vec<u8>,
+    selected: u64,
+    counts: CountOptions,
+    include_properties: bool,
+) -> Result<()> {
     if tile_type == TILE_TYPE_MLT {
-        return super::mlt::accumulate(map, &payload, selected, counts).context("decode MLT tile");
+        return super::mlt::accumulate(map, &payload, selected, counts, include_properties)
+            .context("decode MLT tile");
     }
-    crate::counting::accumulate_mvt(map, payload, selected, counts)
+    crate::counting::accumulate_mvt_with_props(map, payload, selected, counts, include_properties)
 }
 
 pub fn build_file_layer_list_pmtiles(
@@ -875,7 +887,14 @@ fn counted_layers(
                 bytes_decoded += payload.len() as u64;
             }
             let t_acc = debug_timing.then(Instant::now);
-            accumulate_layers(&mut map, header.tile_type, payload, selected, counts)?;
+            accumulate_layers_with_options(
+                &mut map,
+                header.tile_type,
+                payload,
+                selected,
+                counts,
+                true,
+            )?;
             if let Some(t_acc) = t_acc {
                 decode_elapsed += t_acc.elapsed();
                 decoded_entries += 1;

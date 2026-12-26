@@ -4,8 +4,8 @@ use crate::{
     cli::CompareArgs,
     mbtiles::parse_tile_spec,
     pmtiles::{
-        Entry, Header, accumulate_layers, decode_tile_payload_pmtiles, read_directory_section,
-        read_header, tile_id_from_xyz, tile_id_to_xyz,
+        Entry, Header, LayerAccum, accumulate_layers_with_options, decode_tile_payload_pmtiles,
+        read_directory_section, read_header, tile_id_from_xyz, tile_id_to_xyz,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -128,6 +128,7 @@ struct Cursor {
     stack: Vec<IntoIter<Entry>>,
     previous_end: u64,
     counts: crate::counting::CountOptions,
+    tile_accum: BTreeMap<String, LayerAccum>,
     debug_timing: bool,
     timing: CursorTiming,
 }
@@ -162,6 +163,7 @@ impl Cursor {
                 stack: vec![root.into_iter()],
                 previous_end: 0,
                 counts,
+                tile_accum: BTreeMap::new(),
                 debug_timing: tracing::enabled!(tracing::Level::DEBUG),
                 timing: CursorTiming::default(),
             },
@@ -267,15 +269,22 @@ impl Cursor {
         let payload = self.payload(e)?;
         let h = &self.header;
         let t_acc = self.debug_timing.then(Instant::now);
-        let mut tile = BTreeMap::new();
-        accumulate_layers(&mut tile, h.tile_type, payload, n, self.counts)?;
+        self.tile_accum.clear();
+        accumulate_layers_with_options(
+            &mut self.tile_accum,
+            h.tile_type,
+            payload,
+            n,
+            self.counts,
+            false,
+        )?;
         if let Some(t_acc) = t_acc {
             self.timing.decode_elapsed += t_acc.elapsed();
             self.timing.decoded_entries += 1;
         }
         let t_merge = self.debug_timing.then(Instant::now);
-        for (name, stats) in tile {
-            let l = map.entry(name).or_default();
+        for (name, stats) in self.tile_accum.iter() {
+            let l = map.entry(name.clone()).or_default();
             if self.counts.parts {
                 let a = l.parts_a.get_or_insert(0);
                 let b = l.parts_b.get_or_insert(0);

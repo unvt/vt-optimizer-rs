@@ -1,5 +1,5 @@
 pub mod algo;
-mod mlt;
+pub(crate) mod mlt;
 mod optimize_mlt;
 pub mod processing;
 pub mod stats;

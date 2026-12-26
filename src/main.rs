@@ -29,6 +29,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Some(Command::Compare(args)) => vt_optimizer::compare::run(args)?,
+        Some(Command::LayerStats(args)) => vt_optimizer::compare::layer_stats::run(args)?,
         Some(Command::Inspect(args)) => {
             run_inspect(args)?;
         }

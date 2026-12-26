@@ -39,7 +39,7 @@ pub(super) fn accumulate(
 }
 
 // Match the MVT report's distinct-value counts across property types.
-fn value_text(value: PropValueRef<'_>) -> String {
+pub(crate) fn value_text(value: PropValueRef<'_>) -> String {
     match value {
         PropValueRef::Bool(v) => v.to_string(),
         PropValueRef::I8(v) => v.to_string(),

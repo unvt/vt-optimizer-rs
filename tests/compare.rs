@@ -263,3 +263,74 @@ fn mvt_keeps_declared_feature_count_without_spatial_filter() {
     assert_eq!(layer_report(&mb, &["--parts"])["part_count"], 0);
     assert_eq!(layer_report(&mb, &["--in-tile-only"])["feature_count"], 0);
 }
+
+#[test]
+fn layer_stats_weights_zoom_runs_and_groups_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    let tile = [
+        32, 1, 3, b'p', b'o', b'i', 128, 32, 2, 4, 18, 4, b'r', b'a', b'n', b'k', 2, 0x30, 2, 1, 1,
+        0, 0x13, 0x42, 2, 2, 2, 4, 0x10, 2, 1, 1, 7,
+    ];
+    archive(&a, 0, 4, &tile, true);
+    archive(&b, 1, 1, &tile, false);
+    let output = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("layer-stats")
+        .arg(a)
+        .arg(b)
+        .args(["--keys", "rank", "--report-format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let poi = &report["poi"];
+    assert_eq!(poi["by_zoom"]["0"], serde_json::json!([1, 0]));
+    assert_eq!(poi["by_zoom"]["1"], serde_json::json!([3, 1]));
+    assert_eq!(poi["by_value"]["rank=7"], serde_json::json!([4, 1]));
+}
+
+#[test]
+fn layer_stats_boundary_midpoint_and_dump() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lines.pmtiles");
+    let mut builder = TileLayer::builder("roads", 256).unwrap();
+    let line = geo_types::LineString::from(vec![(-2, 4), (1, 4), (5, 4)]);
+    builder.feature(line.into()).finish().unwrap();
+    let data = builder
+        .finish()
+        .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+        .unwrap();
+    archive(&path, 0, 1, &data, false);
+    let run = |args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&path)
+            .args(["--report-format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let dump = run(&["--dump", "0/0/0/roads"]);
+    let part = &dump[0][0]["parts"][0];
+    assert_eq!(part["points"], 3);
+    assert_eq!(part["first"], serde_json::json!([-32.0, 64.0]));
+    assert_eq!(part["last"], serde_json::json!([80.0, 64.0]));
+    assert_eq!(part["length_px"], 7.0);
+    assert_eq!(run(&["--zoom", "1"]), serde_json::json!({}));
+    assert_eq!(run(&["--length"])["roads"]["total"][0], 7);
+}

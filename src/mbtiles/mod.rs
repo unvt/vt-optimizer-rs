@@ -1981,30 +1981,6 @@ pub fn prune_mbtiles_layer_only(
     Ok(stats)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::tile_column_chunks;
-
-    #[test]
-    fn tile_column_chunks_small_zoom() {
-        let ranges = tile_column_chunks(2, 4).expect("ranges");
-        assert_eq!(ranges, vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
-    }
-
-    #[test]
-    fn tile_column_chunks_even_splits() {
-        let ranges = tile_column_chunks(12, 8).expect("ranges");
-        assert_eq!(ranges.len(), 8);
-        assert_eq!(ranges.first().copied(), Some((0, 511)));
-        assert_eq!(ranges.last().copied(), Some((3584, 4095)));
-    }
-
-    #[test]
-    fn tile_column_chunks_skips_large_zoom() {
-        assert!(tile_column_chunks(33, 8).is_none());
-    }
-}
-
 fn rowid_ranges(conn: &Connection, table: &str, readers: usize) -> Result<Vec<(i64, i64)>> {
     let query = format!("SELECT MIN(rowid), MAX(rowid) FROM {table}",);
     let (min_rowid, max_rowid): (Option<i64>, Option<i64>) =
@@ -2151,4 +2127,28 @@ pub fn simplify_mbtiles_tile(
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tile_column_chunks;
+
+    #[test]
+    fn tile_column_chunks_small_zoom() {
+        let ranges = tile_column_chunks(2, 4).expect("ranges");
+        assert_eq!(ranges, vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn tile_column_chunks_even_splits() {
+        let ranges = tile_column_chunks(12, 8).expect("ranges");
+        assert_eq!(ranges.len(), 8);
+        assert_eq!(ranges.first().copied(), Some((0, 511)));
+        assert_eq!(ranges.last().copied(), Some((3584, 4095)));
+    }
+
+    #[test]
+    fn tile_column_chunks_skips_large_zoom() {
+        assert!(tile_column_chunks(33, 8).is_none());
+    }
 }

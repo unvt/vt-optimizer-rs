@@ -41,7 +41,7 @@ pub(super) fn from_mbtiles(db: &Connection, h: &mut Header) -> Result<Vec<u8>> {
         Some("avif") => 5,
         _ => 0,
     };
-    let bytes = serde_json::to_vec(&map)?;
+    let bytes = super::encode_internal_bytes(&serde_json::to_vec(&map)?, h.internal_compression)?;
     h.metadata_offset = h.data_offset;
     h.metadata_length = bytes.len() as u64;
     h.data_offset += h.metadata_length;

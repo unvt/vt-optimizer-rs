@@ -18,6 +18,7 @@ use brotli::{CompressorWriter, Decompressor};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use rayon::prelude::*;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -25,6 +26,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub fn include_sample(index: u64, total: u64, sample: Option<&crate::mbtiles::SampleSpec>) -> bool {
     match sample {
@@ -319,6 +321,37 @@ pub fn read_directory_section(
     decode_directory(&decoded)
 }
 
+#[inline]
+fn zoom_start_id(z: u8) -> u64 {
+    ((1u128 << (2 * z)) - 1) as u64 / 3
+}
+
+#[inline]
+fn zoom_of_tile_id(id: u64) -> u8 {
+    // 0: 0..1, 1: 1..5, 2: 5..21, ..., z: zoom_start_id(z)..zoom_start_id(z+1)
+    let mut z = 0u8;
+    while z < 31 && id >= zoom_start_id(z + 1) {
+        z += 1;
+    }
+    z
+}
+
+#[inline]
+fn for_each_zoom_run(start_id: u64, run: u32, mut f: impl FnMut(u8, u64, u64)) {
+    let mut id = start_id;
+    let end = start_id + u64::from(run.max(1));
+    while id < end {
+        let z = zoom_of_tile_id(id);
+        let z_end = if z < 31 {
+            zoom_start_id(z + 1).min(end)
+        } else {
+            end
+        };
+        f(z, id, z_end - id);
+        id = z_end;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn accumulate_tile_counts(
     file: &File,
@@ -362,28 +395,29 @@ pub fn accumulate_tile_counts(
         }
         let run = entry.run_length.max(1);
         let length = entry.length as u64;
-        for idx in 0..run {
-            let tile_id = entry.tile_id + idx as u64;
-            let (z, _x, _y) = tile_id_to_xyz(tile_id);
+        for_each_zoom_run(entry.tile_id, run, |z, _first_id, count| {
             if let Some(target_zoom) = zoom_filter
                 && z != target_zoom
             {
-                continue;
+                return;
             }
-            overall.add_tile(length);
-            by_zoom
-                .entry(z)
-                .or_insert_with(|| StatAccum {
-                    tile_count: 0,
-                    total_bytes: 0,
-                    max_bytes: 0,
-                })
-                .add_tile(length);
+            let added_bytes = length * count;
+            overall.tile_count += count;
+            overall.total_bytes += added_bytes;
+            overall.max_bytes = overall.max_bytes.max(length);
+            let zoom_stat = by_zoom.entry(z).or_insert_with(|| StatAccum {
+                tile_count: 0,
+                total_bytes: 0,
+                max_bytes: 0,
+            });
+            zoom_stat.tile_count += count;
+            zoom_stat.total_bytes += added_bytes;
+            zoom_stat.max_bytes = zoom_stat.max_bytes.max(length);
             if max_tile_bytes > 0 && length > max_tile_bytes {
-                *over_limit_tiles += 1;
+                *over_limit_tiles += count;
             }
             if length <= crate::mbtiles::EMPTY_TILE_MAX_BYTES {
-                *empty_tiles += 1;
+                *empty_tiles += count;
             }
             *min_len = Some(min_len.map_or(length, |min| min.min(length)));
             *max_len = Some(max_len.map_or(length, |max| max.max(length)));
@@ -395,9 +429,9 @@ pub fn accumulate_tile_counts(
                 })
                 .or_insert((length, length));
             if let Some(progress) = progress.as_deref_mut() {
-                progress.inc(1);
+                progress.inc(count);
             }
-        }
+        });
     }
     Ok(())
 }
@@ -439,24 +473,22 @@ pub fn build_histogram_from_entries(
             }
             let length = entry.length as u64;
             let run = entry.run_length.max(1);
-            for idx in 0..run {
-                let tile_id = entry.tile_id + idx as u64;
-                let (z, _x, _y) = tile_id_to_xyz(tile_id);
+            let mut bucket = ((length.saturating_sub(min_len)) / bucket_size) as usize;
+            if bucket >= buckets {
+                bucket = buckets - 1;
+            }
+            for_each_zoom_run(entry.tile_id, run, |z, _first_id, count| {
                 if let Some(target_zoom) = zoom_filter
                     && z != target_zoom
                 {
-                    continue;
+                    return;
                 }
-                let mut bucket = ((length.saturating_sub(min_len)) / bucket_size) as usize;
-                if bucket >= buckets {
-                    bucket = buckets - 1;
-                }
-                counts[bucket] += 1;
-                bytes[bucket] += length;
+                counts[bucket] += count;
+                bytes[bucket] += length * count;
                 if let Some(progress) = progress.as_deref_mut() {
-                    progress.inc(1);
+                    progress.inc(count);
                 }
-            }
+            });
         }
     }
 
@@ -578,30 +610,28 @@ pub fn build_zoom_histograms_from_entries(
             }
             let length = entry.length as u64;
             let run = entry.run_length.max(1);
-            for idx in 0..run {
-                let tile_id = entry.tile_id + idx as u64;
-                let (z, _x, _y) = tile_id_to_xyz(tile_id);
+            for_each_zoom_run(entry.tile_id, run, |z, _first_id, count| {
                 if let Some(target_zoom) = zoom_filter
                     && z != target_zoom
                 {
-                    continue;
+                    return;
                 }
                 let Some(accum) = accums.get_mut(&z) else {
-                    continue;
+                    return;
                 };
                 let mut bucket =
                     ((length.saturating_sub(accum.min_len)) / accum.bucket_size) as usize;
                 if bucket >= buckets {
                     bucket = buckets - 1;
                 }
-                accum.counts[bucket] += 1;
-                accum.bytes[bucket] += length;
-                accum.used_tiles += 1;
-                accum.used_bytes += length;
+                accum.counts[bucket] += count;
+                accum.bytes[bucket] += length * count;
+                accum.used_tiles += count;
+                accum.used_bytes += length * count;
                 if let Some(progress) = progress.as_deref_mut() {
-                    progress.inc(1);
+                    progress.inc(count);
                 }
-            }
+            });
         }
     }
 
@@ -708,45 +738,52 @@ pub fn collect_top_tiles_from_entries(
             }
             let length = entry.length as u64;
             let run = entry.run_length.max(1);
-            for idx in 0..run {
-                let tile_id = entry.tile_id + idx as u64;
-                let (z, x, y) = tile_id_to_xyz(tile_id);
+            let maybe_bucket = bucketable
+                && histogram_bucket_index_pmtiles(length, min_len, max_len, histogram_buckets)
+                    == Some(bucket_target);
+            for_each_zoom_run(entry.tile_id, run, |z, first_id, count| {
                 if let Some(target_zoom) = zoom_filter
                     && z != target_zoom
                 {
-                    continue;
+                    return;
                 }
                 if let Some(progress) = progress.as_deref_mut() {
-                    progress.inc(1);
+                    progress.inc(count);
                 }
                 if topn > 0 {
-                    top_heap.push(Reverse((length, z, x, y)));
-                    if top_heap.len() > topn {
-                        top_heap.pop();
-                    }
-                }
-                if bucketable
-                    && let Some(bucket_idx) =
-                        histogram_bucket_index_pmtiles(length, min_len, max_len, histogram_buckets)
-                    && bucket_idx == bucket_target
-                {
-                    bucket_tiles.push(TopTile {
-                        zoom: z,
-                        x,
-                        y,
-                        bytes: length,
-                    });
-                    let list_options = list_options.expect("list options");
-                    if bucket_tiles.len() > list_options.limit {
-                        if list_options.sort == TileSort::Size {
-                            bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
-                        } else {
-                            bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
+                    let could_enter = top_heap.len() < topn
+                        || top_heap.peek().is_some_and(|min| length >= min.0.0);
+                    if could_enter {
+                        for idx in 0..count {
+                            let (_tz, x, y) = tile_id_to_xyz(first_id + idx);
+                            top_heap.push(Reverse((length, z, x, y)));
+                            if top_heap.len() > topn {
+                                top_heap.pop();
+                            }
                         }
-                        bucket_tiles.truncate(list_options.limit);
                     }
                 }
-            }
+                if maybe_bucket {
+                    let list_options = list_options.expect("list options");
+                    for idx in 0..count {
+                        let (_tz, x, y) = tile_id_to_xyz(first_id + idx);
+                        bucket_tiles.push(TopTile {
+                            zoom: z,
+                            x,
+                            y,
+                            bytes: length,
+                        });
+                        if bucket_tiles.len() > list_options.limit {
+                            if list_options.sort == TileSort::Size {
+                                bucket_tiles.sort_by_key(|tile| Reverse(tile.bytes));
+                            } else {
+                                bucket_tiles.sort_by_key(|a| (a.zoom, a.x, a.y));
+                            }
+                            bucket_tiles.truncate(list_options.limit);
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -768,10 +805,22 @@ pub(crate) fn accumulate_layers(
     selected: u64,
     counts: CountOptions,
 ) -> Result<()> {
+    accumulate_layers_with_options(map, tile_type, payload, selected, counts, true)
+}
+
+pub(crate) fn accumulate_layers_with_options(
+    map: &mut BTreeMap<String, LayerAccum>,
+    tile_type: u8,
+    payload: Vec<u8>,
+    selected: u64,
+    counts: CountOptions,
+    include_properties: bool,
+) -> Result<()> {
     if tile_type == TILE_TYPE_MLT {
-        return super::mlt::accumulate(map, &payload, selected, counts).context("decode MLT tile");
+        return super::mlt::accumulate(map, &payload, selected, counts, include_properties)
+            .context("decode MLT tile");
     }
-    crate::counting::accumulate_mvt(map, payload, selected, counts)
+    crate::counting::accumulate_mvt_with_props(map, payload, selected, counts, include_properties)
 }
 
 pub fn build_file_layer_list_pmtiles(
@@ -792,6 +841,74 @@ pub fn build_file_layer_list_pmtiles(
         CountOptions::default(),
     )
 }
+const PAR_BATCH_SIZE: usize = 256;
+
+#[derive(Default)]
+struct LayerBatchTiming {
+    decompress: Duration,
+    decode: Duration,
+    bytes_decoded: u64,
+    decoded_entries: u64,
+}
+
+struct DecodedLayerTile {
+    layers: BTreeMap<String, LayerAccum>,
+    decoded_len: u64,
+    decompress: Duration,
+    decode: Duration,
+}
+
+fn flush_layer_batch(
+    batch: &mut Vec<(Vec<u8>, u64)>,
+    tile_type: u8,
+    tile_compression: u8,
+    counts: CountOptions,
+    map: &mut BTreeMap<String, LayerAccum>,
+    debug_timing: bool,
+) -> Result<LayerBatchTiming> {
+    if batch.is_empty() {
+        return Ok(LayerBatchTiming::default());
+    }
+    let items = std::mem::take(batch);
+    let results: Result<Vec<DecodedLayerTile>> = items
+        .into_par_iter()
+        .map(|(data, selected)| {
+            let t_dec = debug_timing.then(Instant::now);
+            let payload = decode_tile_payload_pmtiles(&data, tile_compression)?;
+            let decompress = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
+            let decoded_len = payload.len() as u64;
+            let mut layers: BTreeMap<String, LayerAccum> = BTreeMap::new();
+            let t_acc = debug_timing.then(Instant::now);
+            accumulate_layers_with_options(
+                &mut layers,
+                tile_type,
+                payload,
+                selected,
+                counts,
+                true,
+            )?;
+            let decode = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
+            Ok(DecodedLayerTile {
+                layers,
+                decoded_len,
+                decompress,
+                decode,
+            })
+        })
+        .collect();
+    let mut timing = LayerBatchTiming::default();
+    for tile in results? {
+        timing.bytes_decoded += tile.decoded_len;
+        timing.decompress += tile.decompress;
+        timing.decode += tile.decode;
+        timing.decoded_entries += 1;
+        for (name, accum) in tile.layers {
+            map.entry(name).or_default().merge(accum);
+        }
+    }
+    Ok(timing)
+}
+
 fn counted_layers(
     mut file: &File,
     header: &Header,
@@ -809,15 +926,31 @@ fn counted_layers(
     let mut index: u64 = 0;
     let mut stack = vec![entries.to_vec()];
 
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let mut io_elapsed = Duration::ZERO;
+    let mut decompress_elapsed = Duration::ZERO;
+    let mut decode_elapsed = Duration::ZERO;
+    let mut dir_elapsed = Duration::ZERO;
+    let mut decoded_entries = 0u64;
+    let mut dir_reads = 0u64;
+    let mut bytes_read = 0u64;
+    let mut bytes_decoded = 0u64;
+    let mut batch: Vec<(Vec<u8>, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
+
     while let Some(entries) = stack.pop() {
         for entry in entries.iter() {
             if entry.run_length == 0 {
                 if entry.length == 0 {
                     continue;
                 }
+                let t0 = debug_timing.then(Instant::now);
                 let leaf_offset = header.leaf_offset + entry.offset;
                 let leaf_entries =
                     read_directory_section(file, header, leaf_offset, entry.length as u64)?;
+                if let Some(t0) = t0 {
+                    dir_elapsed += t0.elapsed();
+                    dir_reads += 1;
+                }
                 stack.push(leaf_entries);
                 continue;
             }
@@ -842,14 +975,58 @@ fn counted_layers(
             if selected == 0 {
                 continue;
             }
+            let t_io = debug_timing.then(Instant::now);
             let data_offset = header.data_offset + entry.offset;
             let mut data = vec![0u8; entry.length as usize];
             file.seek(SeekFrom::Start(data_offset))
                 .context("seek tile data")?;
             file.read_exact(&mut data).context("read tile data")?;
-            let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
-            accumulate_layers(&mut map, header.tile_type, payload, selected, counts)?;
+            if let Some(t_io) = t_io {
+                io_elapsed += t_io.elapsed();
+                bytes_read += data.len() as u64;
+            }
+            batch.push((data, selected));
+            if batch.len() >= PAR_BATCH_SIZE {
+                let bt = flush_layer_batch(
+                    &mut batch,
+                    header.tile_type,
+                    header.tile_compression,
+                    counts,
+                    &mut map,
+                    debug_timing,
+                )?;
+                decompress_elapsed += bt.decompress;
+                decode_elapsed += bt.decode;
+                bytes_decoded += bt.bytes_decoded;
+                decoded_entries += bt.decoded_entries;
+            }
         }
+    }
+    let bt = flush_layer_batch(
+        &mut batch,
+        header.tile_type,
+        header.tile_compression,
+        counts,
+        &mut map,
+        debug_timing,
+    )?;
+    decompress_elapsed += bt.decompress;
+    decode_elapsed += bt.decode;
+    bytes_decoded += bt.bytes_decoded;
+    decoded_entries += bt.decoded_entries;
+    if debug_timing {
+        tracing::debug!(
+            phase = "counted_layers",
+            decoded_entries,
+            dir_reads,
+            bytes_read,
+            bytes_decoded,
+            dir_ms = dir_elapsed.as_secs_f64() * 1000.0,
+            io_ms = io_elapsed.as_secs_f64() * 1000.0,
+            decompress_ms = decompress_elapsed.as_secs_f64() * 1000.0,
+            decode_accum_ms = decode_elapsed.as_secs_f64() * 1000.0,
+            "pmtiles layer decode timing"
+        );
     }
 
     let mut result = map
@@ -984,6 +1161,9 @@ pub fn inspect_pmtiles_with_counts(
     counts: CountOptions,
 ) -> Result<MbtilesReport> {
     ensure_pmtiles_path(path)?;
+    let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
+    let t_total = Instant::now();
+    let t_open = Instant::now();
     let file = File::open(path)
         .with_context(|| format!("failed to open input pmtiles: {}", path.display()))?;
     let header = read_header(&file).context("read header")?;
@@ -992,6 +1172,14 @@ pub fn inspect_pmtiles_with_counts(
     let root_entries =
         read_directory_section(&file, &header, header.root_offset, header.root_length)
             .context("read root directory")?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "open_and_root",
+            ms = t_open.elapsed().as_secs_f64() * 1000.0,
+            root_entries = root_entries.len(),
+            "inspect_pmtiles timing"
+        );
+    }
     let total_estimate = header
         .n_addressed_tiles
         .max(header.n_tile_entries)
@@ -1014,6 +1202,7 @@ pub fn inspect_pmtiles_with_counts(
         use_bar,
         options.no_progress,
     );
+    let t_counts = Instant::now();
     accumulate_tile_counts(
         &file,
         &header,
@@ -1029,10 +1218,19 @@ pub fn inspect_pmtiles_with_counts(
         options.max_tile_bytes,
         counting_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "accumulate_tile_counts",
+            ms = t_counts.elapsed().as_secs_f64() * 1000.0,
+            tile_count = overall.tile_count,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = counting_progress {
         progress.finish();
     }
 
+    let t_hist = Instant::now();
     let histogram = match (min_len, max_len) {
         (Some(min_len), Some(max_len)) => {
             let mut histogram_progress = progress_for_phase(
@@ -1061,6 +1259,13 @@ pub fn inspect_pmtiles_with_counts(
         }
         _ => Vec::new(),
     };
+    if debug_timing {
+        tracing::debug!(
+            phase = "build_histogram",
+            ms = t_hist.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
 
     let needs_top_tiles =
         options.topn > 0 || (options.bucket.is_some() && options.list_tiles.is_some());
@@ -1074,6 +1279,7 @@ pub fn inspect_pmtiles_with_counts(
     } else {
         None
     };
+    let t_top = Instant::now();
     let (top_tiles, bucket_tiles) = collect_top_tiles_from_entries(
         &file,
         &header,
@@ -1087,6 +1293,13 @@ pub fn inspect_pmtiles_with_counts(
         options.histogram_buckets,
         top_tiles_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "collect_top_tiles",
+            ms = t_top.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = top_tiles_progress {
         progress.finish();
     }
@@ -1097,6 +1310,7 @@ pub fn inspect_pmtiles_with_counts(
         use_bar,
         options.no_progress,
     );
+    let t_zhist = Instant::now();
     let histograms_by_zoom = build_zoom_histograms_from_entries(
         &file,
         &header,
@@ -1107,6 +1321,13 @@ pub fn inspect_pmtiles_with_counts(
         options.max_tile_bytes,
         histograms_by_zoom_progress.as_mut(),
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "build_zoom_histograms",
+            ms = t_zhist.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = histograms_by_zoom_progress {
         progress.finish();
     }
@@ -1120,6 +1341,7 @@ pub fn inspect_pmtiles_with_counts(
     } else {
         None
     };
+    let t_layers = Instant::now();
     let mut file_layers = counted_layers(
         &file,
         &header,
@@ -1129,6 +1351,14 @@ pub fn inspect_pmtiles_with_counts(
         layers_progress.as_mut(),
         counts,
     )?;
+    if debug_timing {
+        tracing::debug!(
+            phase = "counted_layers_total",
+            ms = t_layers.elapsed().as_secs_f64() * 1000.0,
+            total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
+            "inspect_pmtiles timing"
+        );
+    }
     if let Some(progress) = layers_progress {
         progress.finish();
     }

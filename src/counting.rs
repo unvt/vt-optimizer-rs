@@ -183,6 +183,16 @@ pub(crate) fn accumulate_mvt(
     selected: u64,
     counts: CountOptions,
 ) -> Result<()> {
+    accumulate_mvt_with_props(map, payload, selected, counts, true)
+}
+
+pub(crate) fn accumulate_mvt_with_props(
+    map: &mut BTreeMap<String, LayerAccum>,
+    payload: Vec<u8>,
+    selected: u64,
+    counts: CountOptions,
+    include_properties: bool,
+) -> Result<()> {
     let reader =
         Reader::new(payload).map_err(|err| anyhow::anyhow!("decode vector tile: {err}"))?;
     let layers = reader
@@ -203,7 +213,7 @@ pub(crate) fn accumulate_mvt(
             if !entry.record(&feature.geometry, layer.extent, counts, selected) {
                 continue;
             }
-            if let Some(props) = feature.properties {
+            if include_properties && let Some(props) = feature.properties {
                 for (key, value) in props {
                     entry.property_keys.insert(key);
                     entry.property_values.insert(format_property_value(&value));

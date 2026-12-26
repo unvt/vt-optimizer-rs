@@ -94,7 +94,7 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.3 タイルデータ（MVT / MLT）
 
-* `inspect`、`compare`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
+* `inspect`、`compare`、`layer-stats`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
 * MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換は対象外。
@@ -123,6 +123,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 `<command>`:
 
 * `compare` : PMTiles v3 同士の比較
+* `layer-stats` : PMTiles v3 のレイヤー別・ズーム別・属性値別集計
 * `inspect` : 統計・分布・サンプリング
 * `optimize`: style ベース最適化（レイヤー削除 + feature 削除）
 * `simplify`: ジオメトリ簡略化
@@ -247,6 +248,17 @@ style 解釈はユーザーが選べる：
 * `--zoom Z` と `--tile Z/X/Y` は排他的。対象を限定してもファイルサイズは全体を示す。
 * `--include-layer-list` または `--tile` で MLT / MVT をデコードし、各入力で選択された全座標の地物数と頂点数をレイヤー名ごとに比較する。属性や形状の同一性は判定しない。
 * `--report-format text|json`（既定 text）。差があっても比較成功時は終了コード 0 とする。
+
+### 4.8 layer-stats
+
+`vt-optimizer layer-stats A.pmtiles [B.pmtiles]` は MVT / MLT を読み、レイヤーごとに合計、ズーム別の値、属性値別の値を表示する。2 入力時は A/B も表示し、B が 0 の場合は `-` とする。
+
+* `--zoom Z` は 0〜31 の単一ズームに限定する。連続するタイル ID はズーム境界で分割し、座標数を乗じる。
+* `--keys class,kind` はキーごとに独立して `key=value` を集計する。既定キーは CLI ヘルプを参照。
+* 既定では `inspect --in-tile-only` と同じ条件で地物を数える。`--with-buffer` でバッファを含める。
+* `--parts`（パート数）、`--length`（線長）、`--area`（面積）は排他的。線長と面積は 256 px 換算で地物ごとに四捨五入する。線分の中点は座標値の小数部を切り捨ててから判定する。面積は各リングをタイル境界でクリップし、内周分を引く。バッファを含める場合は中点判定とクリップを省く。
+* `--dump Z/X/Y/LAYER` はバッファも含め、指定属性と各パートの点数、長さ（px）、始終点（extent 4096 換算）を表示する。面は外周を対象とする。
+* `--report-format json` はレイヤー名をキーに `total`、`by_zoom`、`by_value` の各値を [A, B] で返す。欠損は 0 とする。dump は入力順に地物配列を 2 つ返す。
 
 ## 5. Style 解釈仕様（Mapbox / MapLibre）
 

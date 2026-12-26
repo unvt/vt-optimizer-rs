@@ -196,6 +196,58 @@ fn mbtiles_to_pmtiles_and_back_preserves_counts() {
 }
 
 #[test]
+fn optimized_mvt_metadata_keeps_json_types_and_only_surviving_layers() {
+    use vt_optimizer::pmtiles::{
+        Entry, build_header_with_metadata, decode_internal_bytes, encode_directory, read_header,
+        write_header,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("in.pmtiles");
+    let output = d.path().join("out.pmtiles");
+    let style = d.path().join("style.json");
+    fs::write(&style,r#"{"version":8,"sources":{"osm":{"type":"vector"}},"layers":[{"id":"roads","type":"line","source":"osm","source-layer":"roads"}]}"#).unwrap();
+    let bytes = create_layer_tile();
+    let meta=br#"{"vector_layers":[{"id":"roads"},{"id":"buildings"}],"custom":{"enabled":true},"tilestats":{},"minzoom":0}"#;
+    let root = encode_directory(&[Entry {
+        tile_id: 1,
+        run_length: 1,
+        length: bytes.len() as u32,
+        offset: 0,
+    }])
+    .unwrap();
+    let h = build_header_with_metadata(
+        root.len() as u64,
+        meta.len() as u64,
+        bytes.len() as u64,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+    );
+    let mut f = File::create(&input).unwrap();
+    write_header(&f, &h).unwrap();
+    for data in [root.as_slice(), meta.as_slice(), bytes.as_slice()] {
+        f.write_all(data).unwrap();
+    }
+    drop(f);
+    prune_pmtiles_layer_only(&input, &output, &read_style(&style).unwrap(), false, true).unwrap();
+    let mut f = File::open(&output).unwrap();
+    let h = read_header(&f).unwrap();
+    f.seek(SeekFrom::Start(h.metadata_offset)).unwrap();
+    let mut meta = vec![0; h.metadata_length as usize];
+    f.read_exact(&mut meta).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&decode_internal_bytes(meta, h.internal_compression).unwrap())
+            .unwrap();
+    assert_eq!(json["vector_layers"], serde_json::json!([{"id":"roads"}]));
+    assert_eq!(json["custom"]["enabled"], true);
+    assert_eq!(json["minzoom"], 1);
+    assert!(json.get("tilestats").is_none());
+}
+
+#[test]
 fn inspect_pmtiles_reads_metadata() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pmtiles = dir.path().join("metadata.pmtiles");

@@ -1592,6 +1592,7 @@ fn select_tile_count_query(conn: &Connection, with_zoom: bool) -> Result<String>
 pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
     let staged = crate::archive_output::stage(output)?;
@@ -1681,6 +1682,7 @@ pub fn prune_mbtiles_layer_only(
 ) -> Result<PruneStats> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
@@ -2065,6 +2067,7 @@ pub fn simplify_mbtiles_tile(
 ) -> Result<SimplifyStats> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
+    crate::format::ensure_distinct_output(input, output)?;
 
     let input_conn = Connection::open(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;

@@ -35,6 +35,33 @@ fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
 }
 
 #[test]
+fn layer_stats_rejects_excess_distinct_values_across_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    let mut tile = [
+        32, 1, 3, b'p', b'o', b'i', 128, 32, 2, 4, 18, 4, b'r', b'a', b'n', b'k', 2, 0x30, 2, 1, 1,
+        0, 0x13, 0x42, 2, 2, 2, 4, 0x10, 2, 1, 1, 7,
+    ];
+    archive(&a, 0, 4, &tile, true);
+    *tile.last_mut().unwrap() = 8;
+    archive(&b, 1, 1, &tile, false);
+    for extra in [vec![], vec!["--top-tiles", "1"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args(["--keys", "rank", "--max-values", "1"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("poi exceeds --max-values"));
+    }
+}
+
+#[test]
 fn top_tiles_ranks_split_roads_and_distinguishes_missing_coordinates() {
     use mlt_core::{
         TileLayer,

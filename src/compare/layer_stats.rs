@@ -45,6 +45,9 @@ pub struct Args {
     /// Sum line lengths in pixels.
     #[arg(long, group = "metric")]
     length: bool,
+    /// Fail when a layer exceeds this many distinct key=value groups.
+    #[arg(long,conflicts_with="dump",value_parser=clap::value_parser!(u32).range(1..))]
+    max_values: Option<u32>,
     /// Sum polygon areas in square pixels.
     #[arg(long, group = "metric")]
     area: bool,
@@ -95,9 +98,13 @@ struct Scan<'a> {
 
 const PAR_BATCH_SIZE: usize = 256;
 
-fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>) {
+fn merge_layers(
+    dst: &mut BTreeMap<String, Layer>,
+    src: BTreeMap<String, Layer>,
+    limit: Option<u32>,
+) -> Result<()> {
     for (name, layer) in src {
-        let out = dst.entry(name).or_default();
+        let out = dst.entry(name.clone()).or_default();
         out.total[0] += layer.total[0];
         out.total[1] += layer.total[1];
         for (z, n) in layer.by_zoom {
@@ -121,7 +128,18 @@ fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>)
             e[0] += n[0];
             e[1] += n[1];
         }
+        check_limit(&name, out, limit)?;
     }
+    Ok(())
+}
+fn check_limit(name: &str, layer: &Layer, limit: Option<u32>) -> Result<()> {
+    if let Some(n) = limit {
+        ensure!(
+            layer.by_value.len() <= n as usize,
+            "{name} exceeds --max-values {n}"
+        );
+    }
+    Ok(())
 }
 
 struct BatchItem {
@@ -199,7 +217,7 @@ fn flush_batch(
         timing.decoded_entries += 1;
         timing.decompress += tile.decompress;
         timing.decode += tile.decode;
-        merge_layers(dst, tile.layers);
+        merge_layers(dst, tile.layers, ctx.args.max_values)?;
     }
     Ok(timing)
 }
@@ -460,6 +478,7 @@ impl Scan<'_> {
                     c[self.side] = total;
                     c
                 });
+                check_limit(name, l, a.max_values)?;
             }
         }
         Ok(())

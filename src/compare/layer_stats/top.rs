@@ -185,7 +185,11 @@ pub(super) fn rank(
             {
                 r.ids.start = end;
                 if end == r.ids.end {
-                    merge_layers(&mut scan.layers, std::mem::take(&mut r.layers));
+                    merge_layers(
+                        &mut scan.layers,
+                        std::mem::take(&mut r.layers),
+                        scan.args.max_values,
+                    )?;
                     *slot = Run::next(&mut cursors[i], &range, scan, i, keys)?;
                 }
             }

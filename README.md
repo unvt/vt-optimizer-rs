@@ -163,6 +163,7 @@ vt-optimizer layer-stats a.pmtiles --keys class,subclass
 vt-optimizer layer-stats a.pmtiles b.pmtiles --layers streets,buildings --zoom 12 --keys kind --parts
 vt-optimizer layer-stats a.pmtiles b.pmtiles --length --report-format json
 vt-optimizer layer-stats a.pmtiles b.pmtiles --area
+vt-optimizer layer-stats a.pmtiles b.pmtiles --by-zoom-value --keys kind --report-format json
 vt-optimizer layer-stats a.pmtiles b.pmtiles --dump 14/14554/6449/buildings --keys kind,height
 ```
 

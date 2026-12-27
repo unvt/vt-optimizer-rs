@@ -29,6 +29,9 @@ pub struct Args {
     keys: Vec<String>,
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=31))]
     zoom: Option<u8>,
+    /// Group each attribute value by zoom as well.
+    #[arg(long, conflicts_with = "dump")]
+    by_zoom_value: bool,
     /// Include geometry in tile buffers.
     #[arg(long)]
     with_buffer: bool,
@@ -48,11 +51,14 @@ pub struct Args {
     report_format: String,
 }
 
+type KeyValues = BTreeMap<String, BTreeMap<String, [u64; 2]>>;
 #[derive(Default, Serialize)]
 struct Layer {
     total: [u64; 2],
     by_zoom: BTreeMap<u8, [u64; 2]>,
     by_value: BTreeMap<String, [u64; 2]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    by_zoom_value: BTreeMap<u8, KeyValues>,
 }
 
 #[derive(Serialize)]
@@ -89,6 +95,17 @@ fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>)
             let e = out.by_zoom.entry(z).or_default();
             e[0] += n[0];
             e[1] += n[1];
+        }
+        for (z, keys) in layer.by_zoom_value {
+            let dst = out.by_zoom_value.entry(z).or_default();
+            for (key, values) in keys {
+                let counts = dst.entry(key).or_default();
+                for (value, n) in values {
+                    let e = counts.entry(value).or_default();
+                    e[0] += n[0];
+                    e[1] += n[1];
+                }
+            }
         }
         for (v, n) in layer.by_value {
             let e = out.by_value.entry(v).or_default();
@@ -405,6 +422,17 @@ impl Scan<'_> {
         for (k, v) in attrs {
             self.key_buf.clear();
             let _ = write!(self.key_buf, "{k}={v}");
+            if a.by_zoom_value {
+                for &(z, w) in &self.weights {
+                    l.by_zoom_value
+                        .entry(z)
+                        .or_default()
+                        .entry(k.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_default()[self.side] += n * w;
+                }
+            }
             if let Some(counts) = l.by_value.get_mut(&self.key_buf) {
                 counts[self.side] += total;
             } else {
@@ -470,6 +498,13 @@ impl Scan<'_> {
                 row(&name, l.total);
                 for (z, n) in l.by_zoom {
                     row(&format!("  z{z}"), n)
+                }
+                for (z, keys) in l.by_zoom_value {
+                    for (k, values) in keys {
+                        for (v, n) in values {
+                            row(&format!("  z{z} {k}={v}"), n)
+                        }
+                    }
                 }
                 for (v, n) in l.by_value {
                     row(&format!("  {v}"), n)

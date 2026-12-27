@@ -279,7 +279,13 @@ fn layer_stats_weights_zoom_runs_and_groups_values() {
         .arg("layer-stats")
         .arg(a)
         .arg(b)
-        .args(["--keys", "rank", "--report-format", "json"])
+        .args([
+            "--by-zoom-value",
+            "--keys",
+            "rank",
+            "--report-format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -292,6 +298,14 @@ fn layer_stats_weights_zoom_runs_and_groups_values() {
     assert_eq!(poi["by_zoom"]["0"], serde_json::json!([1, 0]));
     assert_eq!(poi["by_zoom"]["1"], serde_json::json!([3, 1]));
     assert_eq!(poi["by_value"]["rank=7"], serde_json::json!([4, 1]));
+    assert_eq!(
+        poi["by_zoom_value"]["0"]["rank"]["7"],
+        serde_json::json!([1, 0])
+    );
+    assert_eq!(
+        poi["by_zoom_value"]["1"]["rank"]["7"],
+        serde_json::json!([3, 1])
+    );
 }
 
 #[test]

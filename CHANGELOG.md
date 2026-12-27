@@ -8,6 +8,8 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
 ### Added
 - Filter `layer-stats` by layer, break down values by zoom and rank coordinates by metric differences with `--layers`, `--by-zoom-value` and `--top-tiles`.
 - Limit distinct value groups with `--max-values` or aggregate them in temporary SQLite with `--spill-values`.

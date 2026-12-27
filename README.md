@@ -159,7 +159,7 @@ the table shows A, B and A/B. A dash means B is zero.
 
 ```bash
 vt-optimizer layer-stats a.pmtiles --keys class,subclass
-vt-optimizer layer-stats a.pmtiles b.pmtiles --zoom 12 --keys kind --parts
+vt-optimizer layer-stats a.pmtiles b.pmtiles --layers streets,buildings --zoom 12 --keys kind --parts
 vt-optimizer layer-stats a.pmtiles b.pmtiles --length --report-format json
 vt-optimizer layer-stats a.pmtiles b.pmtiles --area
 vt-optimizer layer-stats a.pmtiles b.pmtiles --dump 14/14554/6449/buildings --keys kind,height

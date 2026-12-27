@@ -20,6 +20,9 @@ use std::{
 pub struct Args {
     a: PathBuf,
     b: Option<PathBuf>,
+    /// Include only these comma-separated layer names.
+    #[arg(long, value_delimiter = ',', conflicts_with = "dump")]
+    layers: Vec<String>,
     /// Attribute keys to group independently.
     #[arg(
         long,
@@ -300,16 +303,20 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 impl Scan<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        self.target.is_none_or(|t| t == name)
+            && (self.args.layers.is_empty() || self.args.layers.iter().any(|l| l == name))
+    }
     fn decode(&mut self, kind: u8, data: Vec<u8>, key_set: &HashSet<&str>) -> Result<()> {
         if kind == 6 {
             let mut mlt_decoder = Decoder::default();
             for raw in Parser::default().parse_layers(&data)? {
+                if raw.name().is_some_and(|name| !self.accepts(name)) {
+                    continue;
+                }
                 let ParsedLayer::Tag01(layer) = raw.decode_all(&mut mlt_decoder)? else {
                     anyhow::bail!("unsupported MLT layer tag")
                 };
-                if self.target.is_some_and(|t| t != layer.name()) {
-                    continue;
-                }
                 let mut features = layer.iter_features();
                 while let Some(f) = features.next() {
                     let f = f?;
@@ -329,7 +336,7 @@ impl Scan<'_> {
                 .get_layer_metadata()
                 .map_err(|e| anyhow::anyhow!("{e}"))?
             {
-                if self.target.is_some_and(|t| t != layer.name) {
+                if !self.accepts(&layer.name) {
                     continue;
                 }
                 for f in reader

@@ -1,4 +1,5 @@
 //! Schema comparisons across different tile generators.
+mod top;
 use super::{Cursor, xyz, zoom_start};
 use crate::{
     counting::CountOptions,
@@ -44,12 +45,17 @@ pub struct Args {
     /// Show individual features and part endpoints, including buffers.
     #[arg(long,value_name="Z/X/Y/LAYER",conflicts_with_all=["zoom","metric","with_buffer"])]
     dump: Option<String>,
+    /// Rank the largest absolute metric differences per layer and coverage group.
+    #[arg(long, requires="b", conflicts_with="dump", value_parser=clap::value_parser!(u32).range(1..))]
+    top_tiles: Option<u32>,
     #[arg(long,default_value="text",value_parser=["text","json"])]
     report_format: String,
 }
 
 #[derive(Default, Serialize)]
 struct Layer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_tiles: Option<top::Ranking>,
     total: [u64; 2],
     by_zoom: BTreeMap<u8, [u64; 2]>,
     by_value: BTreeMap<String, [u64; 2]>,
@@ -205,6 +211,10 @@ pub fn run(args: Args) -> Result<()> {
         target,
         weights: vec![],
     };
+    if let Some(limit) = args.top_tiles {
+        top::rank(&mut scan, range, &key_set, limit as usize)?;
+        return scan.print();
+    }
     let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
     let t_total = std::time::Instant::now();
     for (side, path) in std::iter::once(&args.a).chain(args.b.as_ref()).enumerate() {
@@ -468,6 +478,9 @@ impl Scan<'_> {
             };
             for (name, l) in self.layers {
                 row(&name, l.total);
+                if let Some(top) = l.top_tiles {
+                    top.print();
+                }
                 for (z, n) in l.by_zoom {
                     row(&format!("  z{z}"), n)
                 }

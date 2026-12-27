@@ -8,6 +8,16 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Added
+- Filter `layer-stats` by layer, break down values by zoom and rank coordinates by metric differences with `--layers`, `--by-zoom-value` and `--top-tiles`.
+- Limit distinct value groups with `--max-values` or aggregate them in temporary SQLite with `--spill-values`.
+
+### Changed
+- PMTiles MVT optimization streams tile data through a temporary file in the output directory and coalesces identical adjacent tiles. Allow extra disk space for the staged payloads.
+- PMTiles layer scans flush batches at 256 entries or 16 MiB of stored data. Individual tiles exceeding 64 MiB stored or decompressed now fail with coordinate diagnostics.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added

@@ -34,6 +34,120 @@ fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
     file.write_all(data).unwrap();
 }
 
+#[test]
+fn layer_stats_rejects_excess_distinct_values_across_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    let mut tile = [
+        32, 1, 3, b'p', b'o', b'i', 128, 32, 2, 4, 18, 4, b'r', b'a', b'n', b'k', 2, 0x30, 2, 1, 1,
+        0, 0x13, 0x42, 2, 2, 2, 4, 0x10, 2, 1, 1, 7,
+    ];
+    archive(&a, 0, 4, &tile, true);
+    *tile.last_mut().unwrap() = 8;
+    archive(&b, 1, 1, &tile, false);
+    for second in [&a, &b] {
+        for format in ["text", "json"] {
+            for top in [false, true] {
+                let run = |spill: bool| {
+                    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"));
+                    cmd.arg("layer-stats").arg(&a).arg(second).args([
+                        "--keys",
+                        "rank",
+                        "--by-zoom-value",
+                        "--report-format",
+                        format,
+                    ]);
+                    if top {
+                        cmd.args(["--top-tiles", "1"]);
+                    }
+                    if spill {
+                        cmd.arg("--spill-values");
+                    }
+                    let out = cmd.output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    out.stdout
+                };
+                assert_eq!(run(false), run(true));
+            }
+        }
+    }
+    for extra in [vec![], vec!["--top-tiles", "1"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args(["--keys", "rank", "--max-values", "1"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("poi exceeds --max-values"));
+    }
+}
+
+#[test]
+fn top_tiles_ranks_split_roads_and_distinguishes_missing_coordinates() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    for (path, start, count) in [(&a, 0, 1), (&b, 2, 2)] {
+        let mut builder = TileLayer::builder("roads", 256).unwrap();
+        for i in 0..count {
+            builder
+                .feature(
+                    geo_types::LineString::from(vec![
+                        (10 + i * 10, 20),
+                        (if count == 1 { 30 } else { 20 + i * 10 }, 20),
+                    ])
+                    .into(),
+                )
+                .finish()
+                .unwrap();
+        }
+        let data = builder
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        archive(path, start, 3, &data, false);
+    }
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .env("RAYON_NUM_THREADS", threads)
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args(["--parts", "--top-tiles", "1", "--report-format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let result = run("1");
+    assert_eq!(result, run("4"));
+    assert_eq!(result["roads"]["total"], serde_json::json!([3, 6]));
+    let top = &result["roads"]["top_tiles"];
+    assert_eq!(top["common"][0]["tile_id"], 2);
+    assert_eq!(top["common"][0]["delta"], 1);
+    assert_eq!(top["only_a"][0]["tile_id"], 0);
+    assert_eq!(top["only_a"][0]["b"], Value::Null);
+    assert_eq!(top["only_b"][0]["tile_id"], 3);
+    assert_eq!(top["only_b"].as_array().unwrap().len(), 1);
+}
+
 fn compare(a: &Path, b: &Path, args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
         .arg("compare")
@@ -279,7 +393,13 @@ fn layer_stats_weights_zoom_runs_and_groups_values() {
         .arg("layer-stats")
         .arg(a)
         .arg(b)
-        .args(["--keys", "rank", "--report-format", "json"])
+        .args([
+            "--by-zoom-value",
+            "--keys",
+            "rank",
+            "--report-format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -292,6 +412,14 @@ fn layer_stats_weights_zoom_runs_and_groups_values() {
     assert_eq!(poi["by_zoom"]["0"], serde_json::json!([1, 0]));
     assert_eq!(poi["by_zoom"]["1"], serde_json::json!([3, 1]));
     assert_eq!(poi["by_value"]["rank=7"], serde_json::json!([4, 1]));
+    assert_eq!(
+        poi["by_zoom_value"]["0"]["rank"]["7"],
+        serde_json::json!([1, 0])
+    );
+    assert_eq!(
+        poi["by_zoom_value"]["1"]["rank"]["7"],
+        serde_json::json!([3, 1])
+    );
 }
 
 #[test]
@@ -333,4 +461,41 @@ fn layer_stats_boundary_midpoint_and_dump() {
     assert_eq!(part["length_px"], 7.0);
     assert_eq!(run(&["--zoom", "1"]), serde_json::json!({}));
     assert_eq!(run(&["--length"])["roads"]["total"][0], 7);
+}
+
+#[test]
+fn layer_stats_selects_multiple_named_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layers.pmtiles");
+    let mut payload = Vec::new();
+    for name in ["poi", "bus", "sea"] {
+        let mut layer = mlt_core::TileLayer::builder(name, 256).unwrap();
+        layer
+            .feature(geo_types::Point::new(1, 2).into())
+            .finish()
+            .unwrap();
+        payload.extend(
+            layer
+                .finish()
+                .encode(mlt_core::encoder::EncoderConfig::from_profile(
+                    mlt_core::encoder::Profile::FastEncoding,
+                ))
+                .unwrap(),
+        );
+    }
+    archive(&file, 0, 1, &payload, false);
+    let run = |layers: &str| {
+        let r = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&file)
+            .args(["--layers", layers, "--report-format", "json"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{r:?}");
+        serde_json::from_slice::<Value>(&r.stdout).unwrap()
+    };
+    let result = run("poi,bus");
+    assert_eq!(result.as_object().unwrap().len(), 2);
+    assert!(result.get("sea").is_none());
+    assert_eq!(run("missing"), serde_json::json!({}));
 }

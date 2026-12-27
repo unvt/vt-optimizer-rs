@@ -210,12 +210,12 @@ fn optimized_mvt_metadata_keeps_json_types_and_only_surviving_layers() {
     let meta=br#"{"vector_layers":[{"id":"roads"},{"id":"buildings"}],"custom":{"enabled":true},"tilestats":{},"minzoom":0}"#;
     let root = encode_directory(&[Entry {
         tile_id: 1,
-        run_length: 1,
+        run_length: 4,
         length: bytes.len() as u32,
         offset: 0,
     }])
     .unwrap();
-    let h = build_header_with_metadata(
+    let mut h = build_header_with_metadata(
         root.len() as u64,
         meta.len() as u64,
         bytes.len() as u64,
@@ -226,6 +226,7 @@ fn optimized_mvt_metadata_keeps_json_types_and_only_surviving_layers() {
         1,
         1,
     );
+    h.n_addressed_tiles = 4;
     let mut f = File::create(&input).unwrap();
     write_header(&f, &h).unwrap();
     for data in [root.as_slice(), meta.as_slice(), bytes.as_slice()] {
@@ -235,6 +236,8 @@ fn optimized_mvt_metadata_keeps_json_types_and_only_surviving_layers() {
     prune_pmtiles_layer_only(&input, &output, &read_style(&style).unwrap(), false, true).unwrap();
     let mut f = File::open(&output).unwrap();
     let h = read_header(&f).unwrap();
+    assert_eq!(h.n_addressed_tiles, 4);
+    assert_eq!(h.n_tile_entries, 1);
     f.seek(SeekFrom::Start(h.metadata_offset)).unwrap();
     let mut meta = vec![0; h.metadata_length as usize];
     f.read_exact(&mut meta).unwrap();

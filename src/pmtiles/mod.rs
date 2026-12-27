@@ -1,7 +1,7 @@
 pub mod algo;
 mod copy_metadata;
 pub(crate) mod mlt;
-mod optimize_mlt;
+mod optimize;
 pub mod processing;
 pub mod stats;
 pub mod types;

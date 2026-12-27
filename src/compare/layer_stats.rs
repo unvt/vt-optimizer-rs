@@ -1,9 +1,11 @@
 //! Schema comparisons across different tile generators.
+mod spill;
+mod top;
 use super::{Cursor, xyz, zoom_start};
 use crate::{
     counting::CountOptions,
     mbtiles::{format_property_value, parse_tile_spec},
-    pmtiles::{decode_tile_payload_pmtiles, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
+    pmtiles::{decode_batch_tile, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
 };
 use anyhow::{Context, Result, ensure};
 use geo_types::{CoordNum, Geometry as G, LineString, Polygon};
@@ -20,6 +22,9 @@ use std::{
 pub struct Args {
     a: PathBuf,
     b: Option<PathBuf>,
+    /// Include only these comma-separated layer names.
+    #[arg(long, value_delimiter = ',', conflicts_with = "dump")]
+    layers: Vec<String>,
     /// Attribute keys to group independently.
     #[arg(
         long,
@@ -29,6 +34,9 @@ pub struct Args {
     keys: Vec<String>,
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=31))]
     zoom: Option<u8>,
+    /// Group each attribute value by zoom as well.
+    #[arg(long, conflicts_with = "dump")]
+    by_zoom_value: bool,
     /// Include geometry in tile buffers.
     #[arg(long)]
     with_buffer: bool,
@@ -38,21 +46,35 @@ pub struct Args {
     /// Sum line lengths in pixels.
     #[arg(long, group = "metric")]
     length: bool,
+    /// Stream exact value counts through a temporary SQLite database.
+    #[arg(long,conflicts_with_all=["dump","max_values"])]
+    spill_values: bool,
+    /// Fail when a layer exceeds this many distinct key=value groups.
+    #[arg(long,conflicts_with="dump",value_parser=clap::value_parser!(u32).range(1..))]
+    max_values: Option<u32>,
     /// Sum polygon areas in square pixels.
     #[arg(long, group = "metric")]
     area: bool,
     /// Show individual features and part endpoints, including buffers.
     #[arg(long,value_name="Z/X/Y/LAYER",conflicts_with_all=["zoom","metric","with_buffer"])]
     dump: Option<String>,
+    /// Rank the largest absolute metric differences per layer and coverage group.
+    #[arg(long, requires="b", conflicts_with="dump", value_parser=clap::value_parser!(u32).range(1..))]
+    top_tiles: Option<u32>,
     #[arg(long,default_value="text",value_parser=["text","json"])]
     report_format: String,
 }
 
+type KeyValues = BTreeMap<String, BTreeMap<String, [u64; 2]>>;
 #[derive(Default, Serialize)]
 struct Layer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_tiles: Option<top::Ranking>,
     total: [u64; 2],
     by_zoom: BTreeMap<u8, [u64; 2]>,
     by_value: BTreeMap<String, [u64; 2]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    by_zoom_value: BTreeMap<u8, KeyValues>,
 }
 
 #[derive(Serialize)]
@@ -80,22 +102,53 @@ struct Scan<'a> {
 
 const PAR_BATCH_SIZE: usize = 256;
 
-fn merge_layers(dst: &mut BTreeMap<String, Layer>, src: BTreeMap<String, Layer>) {
+fn merge_layers(
+    dst: &mut BTreeMap<String, Layer>,
+    src: BTreeMap<String, Layer>,
+    limit: Option<u32>,
+    store: Option<&spill::Store>,
+) -> Result<()> {
     for (name, layer) in src {
-        let out = dst.entry(name).or_default();
+        let out = dst.entry(name.clone()).or_default();
         out.total[0] += layer.total[0];
         out.total[1] += layer.total[1];
-        for (z, n) in layer.by_zoom {
+        for (&z, n) in &layer.by_zoom {
             let e = out.by_zoom.entry(z).or_default();
             e[0] += n[0];
             e[1] += n[1];
+        }
+        if let Some(db) = store {
+            db.add(&name, &layer)?;
+            continue;
+        }
+        for (z, keys) in layer.by_zoom_value {
+            let dst = out.by_zoom_value.entry(z).or_default();
+            for (key, values) in keys {
+                let counts = dst.entry(key).or_default();
+                for (value, n) in values {
+                    let e = counts.entry(value).or_default();
+                    e[0] += n[0];
+                    e[1] += n[1];
+                }
+            }
         }
         for (v, n) in layer.by_value {
             let e = out.by_value.entry(v).or_default();
             e[0] += n[0];
             e[1] += n[1];
         }
+        check_limit(&name, out, limit)?;
     }
+    Ok(())
+}
+fn check_limit(name: &str, layer: &Layer, limit: Option<u32>) -> Result<()> {
+    if let Some(n) = limit {
+        ensure!(
+            layer.by_value.len() <= n as usize,
+            "{name} exceeds --max-values {n}"
+        );
+    }
+    Ok(())
 }
 
 struct BatchItem {
@@ -132,6 +185,7 @@ fn flush_batch(
     batch: &mut Vec<BatchItem>,
     ctx: &BatchContext<'_>,
     dst: &mut BTreeMap<String, Layer>,
+    store: Option<&spill::Store>,
 ) -> Result<BatchTiming> {
     if batch.is_empty() {
         return Ok(BatchTiming::default());
@@ -141,7 +195,7 @@ fn flush_batch(
         .into_par_iter()
         .map(|item| {
             let t_dec = ctx.debug_timing.then(std::time::Instant::now);
-            let payload = decode_tile_payload_pmtiles(&item.raw, ctx.tile_compression)
+            let payload = decode_batch_tile(&item.raw, ctx.tile_compression)
                 .with_context(|| format!("tile {}", xyz(item.first_id)))?;
             let decompress = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             let decoded_len = payload.len() as u64;
@@ -173,7 +227,7 @@ fn flush_batch(
         timing.decoded_entries += 1;
         timing.decompress += tile.decompress;
         timing.decode += tile.decode;
-        merge_layers(dst, tile.layers);
+        merge_layers(dst, tile.layers, ctx.args.max_values, store)?;
     }
     Ok(timing)
 }
@@ -205,6 +259,12 @@ pub fn run(args: Args) -> Result<()> {
         target,
         weights: vec![],
     };
+    let db = args.spill_values.then(spill::Store::open).transpose()?;
+    let store = db.as_ref();
+    if let Some(limit) = args.top_tiles {
+        top::rank(&mut scan, range, &key_set, limit as usize, store)?;
+        return scan.print(store);
+    }
     let debug_timing = tracing::enabled!(tracing::Level::DEBUG);
     let t_total = std::time::Instant::now();
     for (side, path) in std::iter::once(&args.a).chain(args.b.as_ref()).enumerate() {
@@ -244,6 +304,7 @@ pub fn run(args: Args) -> Result<()> {
                 side,
                 debug_timing,
             };
+            let mut budget = crate::pmtiles::BatchBytes::default();
             let mut batch: Vec<BatchItem> = Vec::with_capacity(PAR_BATCH_SIZE);
             while let Some((ids, e)) = cursor.next_entry(&range)? {
                 let mut weights = Vec::new();
@@ -260,15 +321,16 @@ pub fn run(args: Args) -> Result<()> {
                     weights,
                     first_id: ids.start,
                 });
-                if batch.len() >= PAR_BATCH_SIZE {
-                    let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+                if budget.add(e.length as usize) || batch.len() >= PAR_BATCH_SIZE {
+                    budget = Default::default();
+                    let bt = flush_batch(&mut batch, &ctx, &mut scan.layers, store)?;
                     cursor.timing.bytes_decoded += bt.bytes_decoded;
                     cursor.timing.decompress_elapsed += bt.decompress;
                     decoded_entries += bt.decoded_entries;
                     decode_elapsed += bt.decode;
                 }
             }
-            let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
+            let bt = flush_batch(&mut batch, &ctx, &mut scan.layers, store)?;
             cursor.timing.bytes_decoded += bt.bytes_decoded;
             cursor.timing.decompress_elapsed += bt.decompress;
             decoded_entries += bt.decoded_entries;
@@ -296,20 +358,24 @@ pub fn run(args: Args) -> Result<()> {
             "layer-stats total timing"
         );
     }
-    scan.print()
+    scan.print(store)
 }
 
 impl Scan<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        self.target.is_none_or(|t| t == name)
+            && (self.args.layers.is_empty() || self.args.layers.iter().any(|l| l == name))
+    }
     fn decode(&mut self, kind: u8, data: Vec<u8>, key_set: &HashSet<&str>) -> Result<()> {
         if kind == 6 {
             let mut mlt_decoder = Decoder::default();
             for raw in Parser::default().parse_layers(&data)? {
+                if raw.name().is_some_and(|name| !self.accepts(name)) {
+                    continue;
+                }
                 let ParsedLayer::Tag01(layer) = raw.decode_all(&mut mlt_decoder)? else {
                     anyhow::bail!("unsupported MLT layer tag")
                 };
-                if self.target.is_some_and(|t| t != layer.name()) {
-                    continue;
-                }
                 let mut features = layer.iter_features();
                 while let Some(f) = features.next() {
                     let f = f?;
@@ -329,7 +395,7 @@ impl Scan<'_> {
                 .get_layer_metadata()
                 .map_err(|e| anyhow::anyhow!("{e}"))?
             {
-                if self.target.is_some_and(|t| t != layer.name) {
+                if !self.accepts(&layer.name) {
                     continue;
                 }
                 for f in reader
@@ -405,6 +471,17 @@ impl Scan<'_> {
         for (k, v) in attrs {
             self.key_buf.clear();
             let _ = write!(self.key_buf, "{k}={v}");
+            if a.by_zoom_value {
+                for &(z, w) in &self.weights {
+                    l.by_zoom_value
+                        .entry(z)
+                        .or_default()
+                        .entry(k.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_default()[self.side] += n * w;
+                }
+            }
             if let Some(counts) = l.by_value.get_mut(&self.key_buf) {
                 counts[self.side] += total;
             } else {
@@ -413,15 +490,19 @@ impl Scan<'_> {
                     c[self.side] = total;
                     c
                 });
+                check_limit(name, l, a.max_values)?;
             }
         }
         Ok(())
     }
-    fn print(self) -> Result<()> {
+    fn print(self, store: Option<&spill::Store>) -> Result<()> {
         if self.args.report_format == "json" {
             if self.target.is_some() {
                 println!("{}", serde_json::to_string(&self.dump)?)
             } else {
+                if let Some(db) = store {
+                    return db.json(&self.layers);
+                }
                 println!("{}", serde_json::to_string(&self.layers)?)
             }
         } else if let Some(spec) = &self.args.dump {
@@ -468,8 +549,22 @@ impl Scan<'_> {
             };
             for (name, l) in self.layers {
                 row(&name, l.total);
+                if let Some(top) = l.top_tiles {
+                    top.print();
+                }
                 for (z, n) in l.by_zoom {
                     row(&format!("  z{z}"), n)
+                }
+                if let Some(db) = store {
+                    db.text(&name, &row)?;
+                    continue;
+                }
+                for (z, keys) in l.by_zoom_value {
+                    for (k, values) in keys {
+                        for (v, n) in values {
+                            row(&format!("  z{z} {k}={v}"), n)
+                        }
+                    }
                 }
                 for (v, n) in l.by_value {
                     row(&format!("  {v}"), n)

@@ -158,10 +158,14 @@ between two tile generators. It accepts one or two PMTiles v3 archives
 the table shows A, B and A/B. A dash means B is zero.
 
 ```bash
+vt-optimizer layer-stats a.pmtiles --keys name --max-values 100000
+vt-optimizer layer-stats a.pmtiles b.pmtiles --keys name --spill-values --report-format json
+vt-optimizer layer-stats a.pmtiles b.pmtiles --parts --top-tiles 10
 vt-optimizer layer-stats a.pmtiles --keys class,subclass
-vt-optimizer layer-stats a.pmtiles b.pmtiles --zoom 12 --keys kind --parts
+vt-optimizer layer-stats a.pmtiles b.pmtiles --layers streets,buildings --zoom 12 --keys kind --parts
 vt-optimizer layer-stats a.pmtiles b.pmtiles --length --report-format json
 vt-optimizer layer-stats a.pmtiles b.pmtiles --area
+vt-optimizer layer-stats a.pmtiles b.pmtiles --by-zoom-value --keys kind --report-format json
 vt-optimizer layer-stats a.pmtiles b.pmtiles --dump 14/14554/6449/buildings --keys kind,height
 ```
 
@@ -188,6 +192,42 @@ exterior rings for polygons.
 JSON reports map layer names to `total`, `by_zoom` and `by_value`. Each
 measurement is an `[A, B]` pair with zero for an absent input or row.
 Dump JSON contains two feature arrays in input order.
+
+### Find the tile with the largest difference
+
+Compare two archives with the same layer names. This example selects roads,
+ranks coordinates by part count and uses `jq` to inspect the first result.
+
+```sh
+a=cosmotiler.pmtiles
+b=planetiler.pmtiles
+vt-optimizer layer-stats "$a" "$b" --zoom 12 --layers streets --keys kind \
+  --parts --by-zoom-value --top-tiles 10 --report-format json > streets.json
+
+tile=$(jq -r '.streets.top_tiles.common[0] | select(. != null) | .xyz + "/" + .layer' streets.json)
+if [ -n "$tile" ]; then
+  vt-optimizer layer-stats "$a" "$b" --dump "$tile" --keys kind
+fi
+```
+
+- `by_zoom_value["12"]["kind"]` maps each value to its `[A, B]` counts.
+  The key and value stay separate even when either contains `=`.
+- `top_tiles` has three lists per layer. `common` includes shared coordinates
+  with unequal measurements. `only_a` and `only_b` list missing coordinates
+  on the other side. Each list holds up to N rows ordered by absolute
+  difference, then ascending PMTiles tile ID.
+- `delta` is B minus A. A missing tile is `null` and contributes zero to
+  the difference. A present tile without the selected layer measures zero.
+  The text summary retains its A/B ratio.
+- The ranked scan reads runs in order. The dump includes buffered geometry,
+  so its part count can differ from the default in-tile count.
+
+For high-cardinality keys such as names, use `--max-values N` to stop if
+any layer exceeds N distinct `key=value` groups across both inputs.
+Use `--spill-values` to stream exact counts via temporary SQLite when
+the full value table would consume too much memory. This trades disk space
+and processing time for lower memory use on large value sets. Choose one
+of these modes. Both are optional.
 
 ### Optimize
 

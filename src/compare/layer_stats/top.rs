@@ -90,6 +90,7 @@ pub(super) fn rank(
     range: Range<u64>,
     keys: &HashSet<&str>,
     limit: usize,
+    store: Option<&spill::Store>,
 ) -> Result<()> {
     let mut cursors = [
         Cursor::open(&scan.args.a, Default::default())?.0,
@@ -189,6 +190,7 @@ pub(super) fn rank(
                         &mut scan.layers,
                         std::mem::take(&mut r.layers),
                         scan.args.max_values,
+                        store,
                     )?;
                     *slot = Run::next(&mut cursors[i], &range, scan, i, keys)?;
                 }

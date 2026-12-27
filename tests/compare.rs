@@ -46,6 +46,36 @@ fn layer_stats_rejects_excess_distinct_values_across_archives() {
     archive(&a, 0, 4, &tile, true);
     *tile.last_mut().unwrap() = 8;
     archive(&b, 1, 1, &tile, false);
+    for second in [&a, &b] {
+        for format in ["text", "json"] {
+            for top in [false, true] {
+                let run = |spill: bool| {
+                    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"));
+                    cmd.arg("layer-stats").arg(&a).arg(second).args([
+                        "--keys",
+                        "rank",
+                        "--by-zoom-value",
+                        "--report-format",
+                        format,
+                    ]);
+                    if top {
+                        cmd.args(["--top-tiles", "1"]);
+                    }
+                    if spill {
+                        cmd.arg("--spill-values");
+                    }
+                    let out = cmd.output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    out.stdout
+                };
+                assert_eq!(run(false), run(true));
+            }
+        }
+    }
     for extra in [vec![], vec!["--top-tiles", "1"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
             .arg("layer-stats")

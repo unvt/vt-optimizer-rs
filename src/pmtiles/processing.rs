@@ -264,26 +264,50 @@ pub fn encode_internal_bytes(data: &[u8], internal_compression: u8) -> Result<Ve
     }
 }
 
-pub fn decode_tile_payload_pmtiles(data: &[u8], tile_compression: u8) -> Result<Vec<u8>> {
-    if data.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = GzDecoder::new(data);
-        let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .context("decode gzip tile data")?;
-        return Ok(decoded);
-    }
-    match tile_compression {
-        0 => Ok(data.to_vec()),
-        1 => Ok(data.to_vec()),
-        2 | 3 => {
-            let mut decoder = Decompressor::new(data, 4096);
-            let mut decoded = Vec::new();
-            decoder
-                .read_to_end(&mut decoded)
-                .context("decode brotli tile data")?;
-            Ok(decoded)
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TILE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct BatchBytes(usize);
+impl BatchBytes {
+    pub(crate) fn add(&mut self, size: usize) -> bool {
+        self.0 += size;
+        if self.0 >= BATCH_BYTES {
+            self.0 = 0;
+            true
+        } else {
+            false
         }
+    }
+}
+
+pub(crate) fn decode_batch_tile(data: &[u8], compression: u8) -> Result<Vec<u8>> {
+    decode_bounded(data, compression, MAX_TILE_BYTES)
+}
+
+pub fn decode_tile_payload_pmtiles(data: &[u8], compression: u8) -> Result<Vec<u8>> {
+    decode_bounded(data, compression, usize::MAX)
+}
+
+fn decode_bounded(data: &[u8], compression: u8, limit: usize) -> Result<Vec<u8>> {
+    let read = |reader: &mut dyn Read, kind: &str| -> Result<Vec<u8>> {
+        let mut decoded = Vec::new();
+        reader
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut decoded)
+            .with_context(|| format!("decode {kind} tile data"))?;
+        anyhow::ensure!(decoded.len() <= limit, "decoded tile exceeds {limit} bytes");
+        Ok(decoded)
+    };
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return read(&mut GzDecoder::new(data), "gzip");
+    }
+    match compression {
+        0 | 1 => {
+            anyhow::ensure!(data.len() <= limit, "decoded tile exceeds {limit} bytes");
+            Ok(data.to_vec())
+        }
+        2 | 3 => read(&mut Decompressor::new(data, 4096), "brotli"),
         other => anyhow::bail!("unsupported PMTiles tile compression: {other}"),
     }
 }
@@ -922,7 +946,7 @@ struct DecodedLayerTile {
 }
 
 fn flush_layer_batch(
-    batch: &mut Vec<(Vec<u8>, u64)>,
+    batch: &mut Vec<(Vec<u8>, u64, u64)>,
     tile_type: u8,
     tile_compression: u8,
     counts: CountOptions,
@@ -935,9 +959,12 @@ fn flush_layer_batch(
     let items = std::mem::take(batch);
     let results: Result<Vec<DecodedLayerTile>> = items
         .into_par_iter()
-        .map(|(data, selected)| {
+        .map(|(data, selected, id)| {
             let t_dec = debug_timing.then(Instant::now);
-            let payload = decode_tile_payload_pmtiles(&data, tile_compression)?;
+            let payload = decode_batch_tile(&data, tile_compression).with_context(|| {
+                let (z, x, y) = tile_id_to_xyz(id);
+                format!("tile {z}/{x}/{y}")
+            })?;
             let decompress = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
             let decoded_len = payload.len() as u64;
             let mut layers: BTreeMap<String, LayerAccum> = BTreeMap::new();
@@ -998,7 +1025,8 @@ fn counted_layers(
     let mut dir_reads = 0u64;
     let mut bytes_read = 0u64;
     let mut bytes_decoded = 0u64;
-    let mut batch: Vec<(Vec<u8>, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
+    let mut budget = BatchBytes::default();
+    let mut batch: Vec<(Vec<u8>, u64, u64)> = Vec::with_capacity(PAR_BATCH_SIZE);
 
     while let Some(entries) = stack.pop() {
         for entry in entries.iter() {
@@ -1018,6 +1046,7 @@ fn counted_layers(
                 continue;
             }
             let run = entry.run_length.max(1);
+            let mut first_id = 0;
             let mut selected = 0u64;
             for idx in 0..run {
                 let tile_id = entry.tile_id + idx as u64;
@@ -1032,6 +1061,9 @@ fn counted_layers(
                     progress.inc(1);
                 }
                 if include_sample(index, total_tiles, options.sample.as_ref()) {
+                    if selected == 0 {
+                        first_id = tile_id;
+                    }
                     selected += 1;
                 }
             }
@@ -1039,6 +1071,10 @@ fn counted_layers(
                 continue;
             }
             let t_io = debug_timing.then(Instant::now);
+            if entry.length as usize > MAX_TILE_BYTES {
+                let (z, x, y) = tile_id_to_xyz(first_id);
+                anyhow::bail!("tile {z}/{x}/{y} exceeds {MAX_TILE_BYTES} stored bytes");
+            }
             let data_offset = header.data_offset + entry.offset;
             let mut data = vec![0u8; entry.length as usize];
             file.seek(SeekFrom::Start(data_offset))
@@ -1048,8 +1084,9 @@ fn counted_layers(
                 io_elapsed += t_io.elapsed();
                 bytes_read += data.len() as u64;
             }
-            batch.push((data, selected));
-            if batch.len() >= PAR_BATCH_SIZE {
+            batch.push((data, selected, first_id));
+            if budget.add(entry.length as usize) || batch.len() >= PAR_BATCH_SIZE {
+                budget = BatchBytes::default();
                 let bt = flush_layer_batch(
                     &mut batch,
                     header.tile_type,
@@ -1915,4 +1952,20 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     tx.commit().context("commit output")?;
     crate::archive_output::publish_mb(output_conn, staged, output)?;
     Ok(())
+}
+
+#[test]
+fn bounds_parallel_tile_batches_and_expansion() {
+    let mut bytes = BatchBytes::default();
+    assert!(!bytes.add(10));
+    assert!(bytes.add(BATCH_BYTES - 10));
+    assert!(!bytes.add(1));
+    let compressed = encode_tile_payload_pmtiles(&[0; 1025], 2).unwrap();
+    assert!(
+        decode_bounded(&compressed, 2, 1024)
+            .unwrap_err()
+            .to_string()
+            .contains("1024")
+    );
+    assert_eq!(decode_bounded(&compressed, 2, 1025).unwrap().len(), 1025);
 }

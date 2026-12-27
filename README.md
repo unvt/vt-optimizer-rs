@@ -158,6 +158,7 @@ between two tile generators. It accepts one or two PMTiles v3 archives
 the table shows A, B and A/B. A dash means B is zero.
 
 ```bash
+vt-optimizer layer-stats a.pmtiles b.pmtiles --parts --top-tiles 10
 vt-optimizer layer-stats a.pmtiles --keys class,subclass
 vt-optimizer layer-stats a.pmtiles b.pmtiles --zoom 12 --keys kind --parts
 vt-optimizer layer-stats a.pmtiles b.pmtiles --length --report-format json

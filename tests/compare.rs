@@ -34,6 +34,63 @@ fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
     file.write_all(data).unwrap();
 }
 
+#[test]
+fn top_tiles_ranks_split_roads_and_distinguishes_missing_coordinates() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    for (path, start, count) in [(&a, 0, 1), (&b, 2, 2)] {
+        let mut builder = TileLayer::builder("roads", 256).unwrap();
+        for i in 0..count {
+            builder
+                .feature(
+                    geo_types::LineString::from(vec![
+                        (10 + i * 10, 20),
+                        (if count == 1 { 30 } else { 20 + i * 10 }, 20),
+                    ])
+                    .into(),
+                )
+                .finish()
+                .unwrap();
+        }
+        let data = builder
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        archive(path, start, 3, &data, false);
+    }
+    let run = |threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .env("RAYON_NUM_THREADS", threads)
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args(["--parts", "--top-tiles", "1", "--report-format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let result = run("1");
+    assert_eq!(result, run("4"));
+    assert_eq!(result["roads"]["total"], serde_json::json!([3, 6]));
+    let top = &result["roads"]["top_tiles"];
+    assert_eq!(top["common"][0]["tile_id"], 2);
+    assert_eq!(top["common"][0]["delta"], 1);
+    assert_eq!(top["only_a"][0]["tile_id"], 0);
+    assert_eq!(top["only_a"][0]["b"], Value::Null);
+    assert_eq!(top["only_b"][0]["tile_id"], 3);
+    assert_eq!(top["only_b"].as_array().unwrap().len(), 1);
+}
+
 fn compare(a: &Path, b: &Path, args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
         .arg("compare")

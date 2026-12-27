@@ -391,3 +391,40 @@ fn layer_stats_boundary_midpoint_and_dump() {
     assert_eq!(run(&["--zoom", "1"]), serde_json::json!({}));
     assert_eq!(run(&["--length"])["roads"]["total"][0], 7);
 }
+
+#[test]
+fn layer_stats_selects_multiple_named_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layers.pmtiles");
+    let mut payload = Vec::new();
+    for name in ["poi", "bus", "sea"] {
+        let mut layer = mlt_core::TileLayer::builder(name, 256).unwrap();
+        layer
+            .feature(geo_types::Point::new(1, 2).into())
+            .finish()
+            .unwrap();
+        payload.extend(
+            layer
+                .finish()
+                .encode(mlt_core::encoder::EncoderConfig::from_profile(
+                    mlt_core::encoder::Profile::FastEncoding,
+                ))
+                .unwrap(),
+        );
+    }
+    archive(&file, 0, 1, &payload, false);
+    let run = |layers: &str| {
+        let r = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&file)
+            .args(["--layers", layers, "--report-format", "json"])
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{r:?}");
+        serde_json::from_slice::<Value>(&r.stdout).unwrap()
+    };
+    let result = run("poi,bus");
+    assert_eq!(result.as_object().unwrap().len(), 2);
+    assert!(result.get("sea").is_none());
+    assert_eq!(run("missing"), serde_json::json!({}));
+}

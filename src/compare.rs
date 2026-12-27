@@ -4,7 +4,7 @@ use crate::{
     cli::CompareArgs,
     mbtiles::parse_tile_spec,
     pmtiles::{
-        Entry, Header, LayerAccum, accumulate_layers_with_options, decode_tile_payload_pmtiles,
+        Entry, Header, LayerAccum, accumulate_layers_with_options, decode_batch_tile,
         read_directory_section, read_header, tile_id_from_xyz, tile_id_to_xyz,
     },
 };
@@ -129,7 +129,8 @@ struct Cursor {
     header: Header,
     directory: crate::pmtiles::DirectoryCursor,
     counts: crate::counting::CountOptions,
-    pending_layers: Vec<(Vec<u8>, u64, String)>,
+    budget: crate::pmtiles::BatchBytes,
+    pending_layers: Vec<(Vec<u8>, u64, u64)>,
     debug_timing: bool,
     timing: CursorTiming,
 }
@@ -163,6 +164,7 @@ impl Cursor {
                 header: h,
                 directory: crate::pmtiles::DirectoryCursor::new(root),
                 counts,
+                budget: Default::default(),
                 pending_layers: Vec::with_capacity(PAR_BATCH_SIZE),
                 debug_timing: tracing::enabled!(tracing::Level::DEBUG),
                 timing: CursorTiming::default(),
@@ -208,6 +210,12 @@ impl Cursor {
             .context("tile offset overflow")?;
         let t_io = self.debug_timing.then(Instant::now);
         self.file.seek(SeekFrom::Start(offset))?;
+        ensure!(
+            e.length as usize <= crate::pmtiles::MAX_TILE_BYTES,
+            "tile {} exceeds {} stored bytes",
+            xyz(e.tile_id),
+            crate::pmtiles::MAX_TILE_BYTES
+        );
         let mut data = vec![0; e.length as usize];
         self.file.read_exact(&mut data)?;
         if let Some(t_io) = t_io {
@@ -219,7 +227,8 @@ impl Cursor {
     fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let data = self.raw_tile(e)?;
         let t_dec = self.debug_timing.then(Instant::now);
-        let payload = decode_tile_payload_pmtiles(&data, self.header.tile_compression)?;
+        let payload = decode_batch_tile(&data, self.header.tile_compression)
+            .with_context(|| xyz(e.tile_id))?;
         if let Some(t_dec) = t_dec {
             self.timing.decompress_elapsed += t_dec.elapsed();
             self.timing.bytes_decoded += payload.len() as u64;
@@ -235,13 +244,9 @@ impl Cursor {
         is_a: bool,
     ) -> Result<()> {
         let data = self.raw_tile(e)?;
-        let label = if self.debug_timing {
-            xyz(first_id)
-        } else {
-            String::new()
-        };
-        self.pending_layers.push((data, n, label));
-        if self.pending_layers.len() >= PAR_BATCH_SIZE {
+        self.pending_layers.push((data, n, first_id));
+        if self.budget.add(e.length as usize) || self.pending_layers.len() >= PAR_BATCH_SIZE {
+            self.budget = Default::default();
             self.flush_layers(map, is_a)?;
         }
         Ok(())
@@ -263,16 +268,16 @@ impl Cursor {
         }
         let results: Result<Vec<DecodedTile>> = items
             .into_par_iter()
-            .map(|(data, n, label)| {
+            .map(|(data, n, first_id)| {
                 let t_dec = debug_timing.then(Instant::now);
-                let payload = decode_tile_payload_pmtiles(&data, tile_compression)
-                    .with_context(|| format!("decode tile {label}"))?;
+                let payload = decode_batch_tile(&data, tile_compression)
+                    .with_context(|| format!("decode tile {}", xyz(first_id)))?;
                 let decompress = t_dec.map_or(Duration::ZERO, |t| t.elapsed());
                 let decoded_len = payload.len() as u64;
                 let mut layers = BTreeMap::new();
                 let t_acc = debug_timing.then(Instant::now);
                 accumulate_layers_with_options(&mut layers, tile_type, payload, n, counts, false)
-                    .with_context(|| format!("decode tile {label}"))?;
+                    .with_context(|| format!("decode tile {}", xyz(first_id)))?;
                 let decode = t_acc.map_or(Duration::ZERO, |t| t.elapsed());
                 Ok(DecodedTile {
                     layers,

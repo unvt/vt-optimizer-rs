@@ -4,7 +4,7 @@ use super::{Cursor, xyz, zoom_start};
 use crate::{
     counting::CountOptions,
     mbtiles::{format_property_value, parse_tile_spec},
-    pmtiles::{decode_tile_payload_pmtiles, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
+    pmtiles::{decode_batch_tile, mlt::value_text, tile_id_from_xyz, tile_id_to_xyz},
 };
 use anyhow::{Context, Result, ensure};
 use geo_types::{CoordNum, Geometry as G, LineString, Polygon};
@@ -167,7 +167,7 @@ fn flush_batch(
         .into_par_iter()
         .map(|item| {
             let t_dec = ctx.debug_timing.then(std::time::Instant::now);
-            let payload = decode_tile_payload_pmtiles(&item.raw, ctx.tile_compression)
+            let payload = decode_batch_tile(&item.raw, ctx.tile_compression)
                 .with_context(|| format!("tile {}", xyz(item.first_id)))?;
             let decompress = t_dec.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             let decoded_len = payload.len() as u64;
@@ -274,6 +274,7 @@ pub fn run(args: Args) -> Result<()> {
                 side,
                 debug_timing,
             };
+            let mut budget = crate::pmtiles::BatchBytes::default();
             let mut batch: Vec<BatchItem> = Vec::with_capacity(PAR_BATCH_SIZE);
             while let Some((ids, e)) = cursor.next_entry(&range)? {
                 let mut weights = Vec::new();
@@ -290,7 +291,8 @@ pub fn run(args: Args) -> Result<()> {
                     weights,
                     first_id: ids.start,
                 });
-                if batch.len() >= PAR_BATCH_SIZE {
+                if budget.add(e.length as usize) || batch.len() >= PAR_BATCH_SIZE {
+                    budget = Default::default();
                     let bt = flush_batch(&mut batch, &ctx, &mut scan.layers)?;
                     cursor.timing.bytes_decoded += bt.bytes_decoded;
                     cursor.timing.decompress_elapsed += bt.decompress;

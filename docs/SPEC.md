@@ -200,6 +200,8 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 
 ### 4.5 optimize
 
+MVT と MLT の PMTiles 最適化ではディレクトリ順に走査し、同一内容の連続区間をズームごとに評価する。出力先と同じディレクトリにタイル本体用の一時ファイルを作るため、出力ファイルに加えてその分の空き容量が必要。索引はメモリに保持する。
+
 MVT の PMTiles でも `--drop-empty-tiles` を指定した場合は地物が残らなかった座標を省き、残った座標からヘッダーのズーム範囲を求める。全件削除時は最小・最大ともに 0 とする。
 MVT の PMTiles でも最適化後に残ったレイヤーだけを `vector_layers` に含め、古い `tilestats` は除去する。独自フィールドは JSON 型を保持する。
 

@@ -1,11 +1,13 @@
-//! MLT tiles stay in PMTiles v3. Stream payloads to disk while building the index.
+//! MVT and MLT share a PMTiles v3 writer. Stream payloads to disk while building the index.
 use super::{
     Entry, HEADER_SIZE, Header, decode_internal_bytes, decode_tile_payload_pmtiles,
-    encode_directory, encode_internal_bytes, mlt::Pruner, read_directory_section, tile_id_to_xyz,
-    write_header,
+    encode_directory, encode_internal_bytes,
+    mlt::Pruner,
+    processing::{DirectoryCursor, TILE_TYPE_MLT, read_leaf, section_offset},
+    read_directory_section, tile_id_to_xyz, write_header,
 };
 use crate::mbtiles::PruneStats;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
     fs::File,
@@ -91,44 +93,42 @@ pub(super) fn write(
     let mut previous = Vec::new();
 
     let root = read_directory_section(file, &h, h.root_offset, h.root_length)?;
-    let mut stack = vec![root.into_iter()];
-    while let Some(level) = stack.last_mut() {
-        let Some(e) = level.next() else {
-            stack.pop();
-            continue;
-        };
-        if e.run_length == 0 {
-            ensure!(stack.len() < 4, "invalid PMTiles directory depth");
-            let offset = h
-                .leaf_offset
-                .checked_add(e.offset)
-                .context("leaf offset overflow")?;
-            stack.push(read_directory_section(file, &h, offset, e.length.into())?.into_iter());
-            continue;
-        }
-        file.seek(SeekFrom::Start(
-            h.data_offset
-                .checked_add(e.offset)
-                .context("tile offset overflow")?,
-        ))?;
+    let keep = pruner.style.source_layers();
+    let mut directory = DirectoryCursor::new(root);
+    while let Some((ids, e)) = directory.next_entry(&(0..u64::MAX), |e| read_leaf(file, &h, e))? {
+        file.seek(SeekFrom::Start(section_offset(
+            h.data_offset,
+            h.data_length,
+            &e,
+        )?))?;
         let mut bytes = vec![0; e.length as usize];
         file.read_exact(&mut bytes)?;
         let payload = decode_tile_payload_pmtiles(&bytes, h.tile_compression)?;
-        let end = e
-            .tile_id
-            .checked_add(u64::from(e.run_length))
-            .context("tile range overflow")?;
-        ensure!(end <= u64::MAX / 3, "invalid PMTiles tile ID");
-        let mut id = e.tile_id;
-        while id < end {
-            // A run can span multiple zooms with different style visibility.
+        let mut id = ids.start;
+        while id < ids.end {
             let (z, x, y) = tile_id_to_xyz(id);
-            let next = end.min((((1u128 << (2 * (z + 1))) - 1) / 3) as u64);
+            let next = ids.end.min((((1u128 << (2 * (z + 1))) - 1) / 3) as u64);
             let n = next - id;
             let mut delta = PruneStats::default();
-            let optimized = pruner
-                .prune(&payload, z, &mut delta)
-                .with_context(|| format!("optimize MLT tile {z}/{x}/{y}"))?;
+            let (optimized, empty) = if h.tile_type == TILE_TYPE_MLT {
+                let bytes = pruner
+                    .prune(&payload, z, &mut delta)
+                    .with_context(|| format!("optimize MLT tile {z}/{x}/{y}"))?;
+                let empty = bytes.is_empty();
+                (bytes, empty)
+            } else {
+                let tile = crate::mbtiles::prune_recording_layers(
+                    &payload,
+                    z,
+                    pruner.style,
+                    &keep,
+                    pruner.apply_filters,
+                    pruner.keep_unknown,
+                    (&mut delta, Some(&mut pruner.retained)),
+                )
+                .with_context(|| format!("optimize MVT tile {z}/{x}/{y}"))?;
+                (tile.bytes, tile.empty)
+            };
             for count in delta
                 .removed_features_by_zoom
                 .values_mut()
@@ -138,7 +138,7 @@ pub(super) fn write(
             }
             delta.unknown_filters *= n as usize;
             stats.merge(delta);
-            if drop_empty_tiles && optimized.is_empty() {
+            if drop_empty_tiles && empty {
                 id = next;
                 continue;
             }
@@ -168,6 +168,12 @@ pub(super) fn write(
         }
     }
     data.rewind()?;
+    let mut h = h;
+    if entries.is_empty() {
+        h.min_zoom = 0;
+        h.max_zoom = 0;
+        h.center_zoom = 0;
+    }
     write_archive(file, h, output, &pruner.retained, &entries, data)?;
     Ok(stats)
 }

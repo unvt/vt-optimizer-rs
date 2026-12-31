@@ -239,3 +239,57 @@ fn simplify_does_not_flatten_a_polygon_to_a_line() {
     let polygon = Geometry::Polygon(Polygon::new(exterior, vec![]));
     assert_eq!(simplify_geometry(&polygon, 2.), polygon);
 }
+
+#[test]
+fn simplify_preserves_zero_signed_area_rings() {
+    use geo_types::{Geometry, LineString, Polygon};
+    use vt_optimizer::mbtiles::simplify_geometry;
+    // The two lobes cancel. Removing the redundant point would change
+    // the source ring despite the absence of a reliable winding.
+    for points in [
+        vec![(0, 0), (5, 5), (10, 10), (0, 10), (10, 0), (0, 0)],
+        vec![(0, 0), (2, 0), (4, 0), (2, 0), (0, 0)],
+        vec![(7, 7); 6],
+    ] {
+        let input = Geometry::Polygon(Polygon::new(LineString::from(points), vec![]));
+        for tolerance in [0.1, 100.] {
+            assert_eq!(simplify_geometry(&input, tolerance), input);
+        }
+    }
+}
+
+#[test]
+fn simplify_multipolygon_handles_collapsing_holes_independently() {
+    use geo_types::{Geometry, LineString, MultiPolygon, Polygon};
+    use vt_optimizer::mbtiles::simplify_geometry;
+    let exterior = LineString::from(vec![(0, 0), (20, 0), (40, 0), (40, 40), (0, 40), (0, 0)]);
+    let tiny = LineString::from(vec![(2, 2), (2, 3), (3, 3), (3, 2), (2, 2)]);
+    let large = LineString::from(vec![
+        (10, 10),
+        (10, 20),
+        (10, 30),
+        (30, 30),
+        (30, 10),
+        (10, 10),
+    ]);
+    let small = Polygon::new(
+        LineString::from(vec![(50, 0), (51, 0), (51, 1), (50, 1), (50, 0)]),
+        vec![],
+    );
+    let original = Geometry::MultiPolygon(MultiPolygon(vec![
+        Polygon::new(exterior, vec![tiny.clone(), large]),
+        small.clone(),
+    ]));
+    let expected = Geometry::MultiPolygon(MultiPolygon(vec![
+        Polygon::new(
+            LineString::from(vec![(0, 0), (40, 0), (40, 40), (0, 40), (0, 0)]),
+            vec![
+                tiny,
+                LineString::from(vec![(10, 10), (10, 30), (30, 30), (30, 10), (10, 10)]),
+            ],
+        ),
+        small,
+    ]));
+    assert_eq!(simplify_geometry(&original, 2.), expected);
+    assert_eq!(simplify_geometry(&original, 0.), original);
+}

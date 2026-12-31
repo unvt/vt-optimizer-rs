@@ -599,3 +599,95 @@ fn layer_stats_selects_multiple_named_layers() {
     assert!(result.get("sea").is_none());
     assert_eq!(run("missing"), serde_json::json!({}));
 }
+
+#[test]
+fn spill_matches_memory_across_batches_with_unicode_and_empty_strings() {
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.pmtiles");
+    let special = [
+        "",
+        "東京🌏",
+        "k=v=x",
+        "a\"b\\c\nd",
+        "'sql'",
+        "é",
+        "e\u{301}",
+    ];
+    let mut entries = vec![];
+    let mut data = vec![];
+    // Cross the 256-entry boundary with repeated names and 2,056 unique names.
+    for i in 0..257 {
+        let mut layer = TileLayer::builder("poi", 256).unwrap();
+        let key = layer.add_property("name", PropKind::Str).unwrap();
+        for name in special
+            .iter()
+            .map(|s| s.to_string())
+            .chain((0..8).map(|j| format!("id={i}/{j}")))
+        {
+            let mut feature = layer.feature(geo_types::Point::new(5, 6).into());
+            feature
+                .property(key, PropValue::Str(Some(name.into())))
+                .unwrap();
+            feature.finish().unwrap();
+        }
+        let bytes = layer
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        entries.push(Entry {
+            tile_id: 341 + i,
+            run_length: 1,
+            length: bytes.len() as u32,
+            offset: data.len() as u64,
+        });
+        data.extend(bytes);
+    }
+    let root = encode_directory(&entries).unwrap();
+    let mut h = build_header(
+        root.len() as u64,
+        data.len() as u64,
+        entries.len() as u64,
+        5,
+        5,
+    );
+    h.tile_type = 6;
+    let mut f = File::create(&path).unwrap();
+    write_header(&f, &h).unwrap();
+    f.write_all(&root).unwrap();
+    f.write_all(&data).unwrap();
+    drop(f);
+    let run = |spill: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"));
+        cmd.arg("layer-stats").arg(&path).arg(&path).args([
+            "--keys",
+            "name",
+            "--by-zoom-value",
+            "--report-format",
+            "json",
+        ]);
+        if spill {
+            cmd.arg("--spill-values");
+        }
+        let r = cmd.output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        r.stdout
+    };
+    let bytes = run(true);
+    assert!(
+        bytes == run(false),
+        "SQLite output differs from in-memory output"
+    );
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    let poi = &report["poi"];
+    let names = &poi["by_zoom_value"]["5"]["name"];
+    assert_eq!(names.as_object().unwrap().len(), 2056 + special.len());
+    for v in special {
+        assert_eq!(names[v], serde_json::json!([257, 257]));
+        assert_eq!(poi["by_value"][format!("name={v}")], names[v]);
+    }
+    assert_eq!(names["id=256/7"], serde_json::json!([1, 1]));
+}

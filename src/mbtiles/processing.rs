@@ -121,6 +121,9 @@ pub(crate) fn prune_recording_layers(
                 feature_builder.set_id(id);
             }
             if let Some(props) = feature.properties {
+                // MVT dictionaries are assigned in insertion order. Stabilize re-encoding.
+                let mut props: Vec<_> = props.into_iter().collect();
+                props.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 for (key, value) in props {
                     match value {
                         mvt_reader::feature::Value::String(text) => {
@@ -222,6 +225,9 @@ pub fn simplify_tile_payload(
                 feature_builder.set_id(id);
             }
             if let Some(props) = feature.properties {
+                // MVT dictionaries are assigned in insertion order. Stabilize re-encoding.
+                let mut props: Vec<_> = props.into_iter().collect();
+                props.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 for (key, value) in props {
                     match value {
                         mvt_reader::feature::Value::String(text) => {

@@ -90,6 +90,10 @@ vt-optimizer-rs は、**Mapbox Vector Tiles (MVT)** を格納した **MBTiles / 
 
 ### 3.2 PMTiles（v3）
 
+MBTiles のコピーと変換では入力を読み取り専用で開く。出力の `tiles` または `map` に座標3列の一意制約を付ける。同じ画像を複数座標で参照する場合、正規化形式のコピーでは `images` の行を共有する。座標重複による書き込み失敗時は既存の出力を保持する。
+
+MVT の属性を再構築する際はキー名順で書き出す。同じスタイルで再処理した際にハッシュ表の走査順によって出力が変わるのを防ぐ。
+
 出力の内部圧縮とタイル圧縮は 1（非圧縮）、2（gzip）、3（Brotli）を共通で使用する。旧版の誤った圧縮番号は読み込み時に限り互換処理する。MBTiles からの変換で gzip と非圧縮が混在する場合はエラーとする。
 
 * 入力/出力とも **PMTiles v3** を基本対象とする。
@@ -164,7 +168,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
 * `--read-cache-mb <mb>`: 読み取り側 SQLite cache サイズ（MB）
 * `--write-cache-mb <mb>`: 書き込み側 SQLite cache サイズ（MB）
 * `--drop-empty-tiles`: optimize 後に空タイルを出力しない（サイズ削減優先）
-* `--checkpoint <path>` と `--resume` は未対応。指定した場合は入出力を開く前にエラー終了する。第7章の再開仕様は将来の設計。
+* `--checkpoint <path>` と `--resume` は未対応。指定した場合は入出力を開く前にエラー終了する。再試行は入力を修復した後に先頭から行う。第7章の再開仕様は将来の設計。
 * `--log <level>`: `error|warn|info|debug|trace`
 * `--report-format <text|json|ndjson>`: レポート出力形式（stdout）
 
@@ -184,7 +188,7 @@ vt-optimizer -m <mbtiles> [-s <style.json>] [-o <output>] [-z <z> -x <x> -y <y> 
   * 同様の統計
 * オプション:
 
-  * `--histogram-buckets 10`（デフォルト 10）
+  * `--histogram-buckets 10`（デフォルト 10）。同一サイズのタイルでも指定数の区間を返す。末尾の空区間は観測最大値を超えることがある。
   * `--topn <k>`: 最大タイル（サイズ）上位 k 件（z/x/y、bytes、layer count 等）
   * `--sample <count|ratio>`: サンプリングは **ズームごと**に適用する
   * `--include-layer-list`: レイヤー統計を出力する。
@@ -279,7 +283,7 @@ style 解釈はユーザーが選べる：
 * 既定では `inspect --in-tile-only` と同じ条件で地物を数える。`--with-buffer` でバッファを含める。
 * `--by-zoom-value` で `by_zoom_value[zoom][key][value] = [A, B]` を追加する。キーと値に `=` があっても区別できる。
 * `--parts`（パート数）、`--length`（線長）、`--area`（面積）は排他的。線長と面積は 256 px 換算で地物ごとに四捨五入する。線分の中点は座標値の小数部を切り捨ててから判定する。面積は各リングをタイル境界でクリップし、内周分を引く。バッファを含める場合は中点判定とクリップを省く。
-* `--spill-values` は一時 SQLite に属性値を集計し、値を順に出力する。レイヤー・ズーム・キーと順位表はメモリに残る。`--dump`、`--max-values` と併用不可。各集計値は SQLite の符号付き64ビット整数の範囲に限る。
+* `--spill-values` は一時 SQLite に属性値を集計し、値を順に出力する。レイヤー・ズーム・キーと順位表はメモリに残る。`--dump`、`--max-values` と併用不可。メモリ集計・SQLite 集計のいずれも符号なし64ビット整数まで扱い、加算が上限を超える場合はエラーとする。
 * `--max-values N` は各レイヤーの異なる `key=value` の数を A・B 合算で制限する。既定は無制限。上限を超えると部分集計を出さずエラー終了する。
 * `--dump Z/X/Y/LAYER` はバッファも含め、指定属性と各パートの点数、長さ（px）、始終点（extent 4096 換算）を表示する。面は外周を対象とする。
 * `--top-tiles N` は2入力でレイヤーごとに共通座標の差（同値を除く）、Aのみ、Bのみを別々に出力する。B−Aの絶対値降順、同点はタイルID昇順。欠損座標は null（差の算出時のみ0）、存在する座標で対象レイヤーがない場合は0。XYZとレイヤー名は `--dump` に使える。

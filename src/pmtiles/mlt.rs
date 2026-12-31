@@ -9,7 +9,6 @@ use crate::{
     style::{FilterResult, MapboxStyle},
 };
 use mlt_core::encoder::{EncoderConfig, Profile};
-use varint_rs::VarintReader;
 
 pub(super) fn accumulate(
     map: &mut BTreeMap<String, LayerAccum>,
@@ -137,7 +136,7 @@ impl Pruner<'_> {
 fn take_layer<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8]> {
     // Preserve the original length prefix, dictionaries and streams for intact layers.
     let before = *remaining;
-    let len = remaining.read_u32_varint()? as usize;
+    let len = super::algo::read_varint_u32(remaining)? as usize;
     *remaining = remaining
         .get(len..)
         .ok_or_else(|| anyhow::anyhow!("truncated MLT layer"))?;

@@ -487,3 +487,45 @@ fn prune_mbtiles_drop_empty_tiles() {
     let report = inspect_mbtiles(&output).expect("inspect output");
     assert_eq!(report.overall.tile_count, 0);
 }
+
+#[test]
+fn prune_preserves_extreme_and_shadowed_rowids() {
+    for shadow in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("style.json");
+        fs::write(
+            &path,
+            r#"{"layers":[{"source":"osm","source-layer":"roads"}]}"#,
+        )
+        .unwrap();
+        let style = read_style(&path).unwrap();
+        let input = d.path().join("in.mbtiles");
+        let out = d.path().join("out.mbtiles");
+        let db = rusqlite::Connection::open(&input).unwrap();
+        db.execute_batch("CREATE TABLE metadata(name,value);CREATE TABLE tiles(zoom_level,tile_column,tile_row,tile_data)").unwrap();
+        if shadow {
+            db.execute_batch("ALTER TABLE tiles ADD COLUMN rowid INTEGER")
+                .unwrap();
+        }
+        for (x, id) in [(0, i64::MIN), (1, i64::MAX)] {
+            db.execute("INSERT INTO tiles(_rowid_,zoom_level,tile_column,tile_row,tile_data) VALUES(?1,1,?2,0,?3)",(id,x,create_layer_tile())).unwrap();
+        }
+        prune_mbtiles_layer_only(
+            &input,
+            &out,
+            &style,
+            false,
+            PruneOptions {
+                threads: 1,
+                readers: 2,
+                io_batch: 1,
+                read_cache_mb: None,
+                write_cache_mb: None,
+                keep_unknown_filters: true,
+                drop_empty_tiles: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(vt_optimizer::verify::verify(&out).unwrap(), 2);
+    }
+}

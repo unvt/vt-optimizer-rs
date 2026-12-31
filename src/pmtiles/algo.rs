@@ -4,7 +4,7 @@ use crate::pmtiles::{
 };
 use anyhow::{Context, Result};
 use hilbert_2d::{Variant, h2xy_discrete, xy2h_discrete};
-use varint_rs::{VarintReader, VarintWriter};
+use varint_rs::VarintWriter;
 
 pub fn histogram_bucket_index_pmtiles(
     value: u64,
@@ -21,7 +21,7 @@ pub fn histogram_bucket_index_pmtiles(
         return None;
     }
     let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+    let bucket_size = range.div_ceil(buckets as u64);
     let mut bucket = ((value.saturating_sub(min_len)) / bucket_size) as usize;
     if bucket >= buckets {
         bucket = buckets - 1;
@@ -108,8 +108,32 @@ pub fn encode_directory(entries: &[Entry]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+pub(super) fn read_varint_u64(data: &mut &[u8]) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some((&byte, rest)) = data.split_first() else {
+            anyhow::bail!("unexpected EOF in varint");
+        };
+        *data = rest;
+        if shift == 63 && byte > 1 {
+            anyhow::bail!("varint overflow");
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        anyhow::ensure!(shift <= 63, "varint overflow");
+    }
+}
+
+pub(super) fn read_varint_u32(data: &mut &[u8]) -> Result<u32> {
+    u32::try_from(read_varint_u64(data)?).context("u32 varint overflow")
+}
+
 pub fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
-    let n_entries = data.read_usize_varint()?;
+    let n_entries = usize::try_from(read_varint_u64(&mut data)?).context("entry count overflow")?;
     anyhow::ensure!(
         n_entries <= data.len() / 4,
         "directory entry count exceeds available bytes"
@@ -127,22 +151,22 @@ pub fn decode_directory(mut data: &[u8]) -> Result<Vec<Entry>> {
     let mut next_tile_id = 0u64;
     for entry in entries.iter_mut() {
         next_tile_id = next_tile_id
-            .checked_add(data.read_u64_varint()?)
+            .checked_add(read_varint_u64(&mut data)?)
             .context("tile ID overflow")?;
         entry.tile_id = next_tile_id;
     }
 
     for entry in entries.iter_mut() {
-        entry.run_length = data.read_u32_varint()?;
+        entry.run_length = read_varint_u32(&mut data)?;
     }
 
     for entry in entries.iter_mut() {
-        entry.length = data.read_u32_varint()?;
+        entry.length = read_varint_u32(&mut data)?;
     }
 
     let mut last_entry: Option<Entry> = None;
     for entry in entries.iter_mut() {
-        let offset = data.read_u64_varint()?;
+        let offset = read_varint_u64(&mut data)?;
         entry.offset = if offset == 0 {
             let prev = last_entry.as_ref().context("invalid directory entry")?;
             prev.offset

@@ -266,3 +266,22 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn directory_budget_includes_the_header() {
+    // Four columns per entry plus a two-byte entry count, with contiguous offsets.
+    for (n, inline) in [(4063, true), (4064, false)] {
+        let entries = (0..n)
+            .map(|id| Entry {
+                tile_id: id,
+                offset: id,
+                length: 1,
+                run_length: 1,
+            })
+            .collect::<Vec<_>>();
+        let (root, leaves) = directories(&entries, 1).unwrap();
+        assert!(root.len() + HEADER_SIZE <= 16384);
+        assert_eq!(leaves.is_empty(), inline);
+    }
+}

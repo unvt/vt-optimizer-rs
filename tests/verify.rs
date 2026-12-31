@@ -90,3 +90,105 @@ fn deep_reports_bad_gzip_with_xyz() {
     let r = deep();
     assert!(r.status.success(), "{r:?}");
 }
+
+fn assert_rejected(path: &Path, cmd: &str, args: &[&str], expected: &[&str]) {
+    let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg(cmd)
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+    for message in expected {
+        assert!(error.contains(message), "expected {message:?} in {error}");
+    }
+}
+
+#[test]
+fn verify_rejects_inconsistent_leaf_and_out_of_bounds_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.pmtiles");
+    for (first, len, expected) in [
+        (1, 1, None),
+        (2, 1, Some("invalid first tile in leaf")),
+        (1, 2, Some("outside data section")),
+    ] {
+        let leaf = encode_directory(&[Entry {
+            tile_id: first,
+            run_length: 1,
+            offset: 0,
+            length: len,
+        }])
+        .unwrap();
+        let root = encode_directory(&[Entry {
+            tile_id: 1,
+            run_length: 0,
+            offset: 0,
+            length: leaf.len() as u32,
+        }])
+        .unwrap();
+        let mut h = build_header(root.len() as u64, 1, 1, 1, 1);
+        h.leaf_offset = h.data_offset;
+        h.leaf_length = leaf.len() as u64;
+        h.data_offset += h.leaf_length;
+        let mut file = File::create(&path).unwrap();
+        write_header(&file, &h).unwrap();
+        file.write_all(&root).unwrap();
+        file.write_all(&leaf).unwrap();
+        file.write_all(&[0]).unwrap();
+        drop(file);
+        if let Some(message) = expected {
+            assert_rejected(&path, "verify", &[], &[message]);
+        } else {
+            verify(&path, true);
+        }
+    }
+}
+
+fn gzip_archive(path: &Path, data: &[u8]) {
+    let root = encode_directory(&[Entry {
+        tile_id: 1,
+        run_length: 1,
+        offset: 0,
+        length: data.len() as u32,
+    }])
+    .unwrap();
+    let mut h = build_header(root.len() as u64, data.len() as u64, 1, 1, 1);
+    h.tile_type = 1;
+    h.tile_compression = 2;
+    let mut file = File::create(path).unwrap();
+    write_header(&file, &h).unwrap();
+    file.write_all(&root).unwrap();
+    file.write_all(data).unwrap();
+}
+
+#[test]
+fn deep_verification_locates_truncated_gzip_in_pmtiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gzip.pmtiles");
+    gzip_archive(&path, &[0x1f, 0x8b, 8, 0]);
+    verify(&path, true);
+    assert_rejected(&path, "verify", &["--deep"], &["1/0/0", "gzip"]);
+}
+
+#[test]
+fn layer_stats_reports_xyz_when_gzip_expands_beyond_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversize.pmtiles");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    // Keep the fixture small on disk and stream the uncompressed input.
+    std::io::copy(
+        &mut std::io::Read::take(std::io::repeat(0), 64 * 1024 * 1024 + 1),
+        &mut encoder,
+    )
+    .unwrap();
+    gzip_archive(&path, &encoder.finish().unwrap());
+    assert_rejected(
+        &path,
+        "layer-stats",
+        &[],
+        &["1/0/0", "decoded tile exceeds", "67108864"],
+    );
+}

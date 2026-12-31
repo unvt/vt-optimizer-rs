@@ -3,6 +3,10 @@ use std::{fs::File, io::Write, path::Path, process::Command};
 use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
 
 fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
+    archive_typed(path, start, run, data, leaf, 6);
+}
+
+fn archive_typed(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool, tile_type: u8) {
     let mut dir = encode_directory(&[Entry {
         tile_id: start,
         run_length: run,
@@ -23,7 +27,7 @@ fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
     }
     let mut h = build_header(dir.len() as u64, data.len() as u64, 1, 0, 1);
     h.n_addressed_tiles = run.into();
-    h.tile_type = 6;
+    h.tile_type = tile_type;
     h.leaf_offset = h.data_offset;
     h.leaf_length = leaves.len() as u64;
     h.data_offset += h.leaf_length;
@@ -258,6 +262,156 @@ fn layer_report(file: &Path, flags: &[&str]) -> Value {
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     serde_json::from_slice::<Value>(&r.stdout).unwrap()["file_layers"][0].clone()
+}
+
+#[test]
+fn mvt_mlt_parity_before_and_after_style_filtering() {
+    use geo_types::{Geometry, LineString, Point, Polygon};
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    use vt_optimizer::{pmtiles::prune_pmtiles_layer_only, style::read_style};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(format!("{name}.pmtiles"));
+    let a = path("mvt");
+    let b = path("mlt");
+    let mut tile = mvt::Tile::new(256);
+    let mut mvt = tile.create_layer("sample");
+    let mut mlt = TileLayer::builder("sample", 256).unwrap();
+    let kind = mlt.add_property("kind", PropKind::Str).unwrap();
+    let shapes = |coords: &[(i32, i32)]| {
+        let ints = LineString::from(coords.to_vec());
+        let floats = LineString::from(
+            coords
+                .iter()
+                .map(|&(x, y)| (x as f32, y as f32))
+                .collect::<Vec<_>>(),
+        );
+        (ints, floats)
+    };
+    let (li, lf) = shapes(&[(10, 10), (13, 14), (25, 14)]);
+    let (ri, rf) = shapes(&[(10, 10), (30, 10), (30, 20), (10, 20), (10, 10)]);
+    for (value, ints, floats) in [
+        (
+            "point",
+            Geometry::Point(Point::new(5, 5)),
+            Geometry::Point(Point::new(5., 5.)),
+        ),
+        ("line", Geometry::LineString(li), Geometry::LineString(lf)),
+        (
+            "area",
+            Geometry::Polygon(Polygon::new(ri, vec![])),
+            Geometry::Polygon(Polygon::new(rf, vec![])),
+        ),
+        (
+            "remove",
+            Geometry::Point(Point::new(8, 9)),
+            Geometry::Point(Point::new(8., 9.)),
+        ),
+    ] {
+        let mut f = mvt.into_feature(vt_optimizer::mbtiles::encode_geometry(&floats).unwrap());
+        f.add_tag_string("kind", value);
+        mvt = f.into_layer();
+        let mut f = mlt.feature(ints);
+        f.property(kind, PropValue::Str(Some(value.into())))
+            .unwrap();
+        f.finish().unwrap();
+    }
+    tile.add_layer(mvt).unwrap();
+    archive_typed(&a, 0, 2, &tile.to_bytes().unwrap(), false, 1);
+    archive(
+        &b,
+        0,
+        2,
+        &mlt.finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap(),
+        true,
+    );
+    let style_path = dir.path().join("style.json");
+    std::fs::write(
+        &style_path,
+        r#"{"layers":[{"source":"osm","source-layer":"sample","filter":["!=","kind","remove"]}]}"#,
+    )
+    .unwrap();
+    let style = read_style(&style_path).unwrap();
+    let c = path("filtered-mvt");
+    let d = path("filtered-mlt");
+    for (input, output) in [(&a, &c), (&b, &d)] {
+        let stats = prune_pmtiles_layer_only(input, output, &style, true, false).unwrap();
+        assert_eq!(
+            stats.removed_features_by_zoom,
+            std::collections::BTreeMap::from([(0, 1), (1, 1)])
+        );
+    }
+    for (left, right, count) in [(&a, &b, 4), (&c, &d, 3)] {
+        assert_format_parity(left, right, count);
+    }
+}
+
+// The shared run covers one coordinate each at z0 and z1.
+// The line has length 5 + 12 and the rectangle covers 20 x 10 pixels.
+fn assert_format_parity(left: &Path, right: &Path, count: i32) {
+    let x = layer_report(left, &["--parts", "--length"]);
+    let y = layer_report(right, &["--parts", "--length"]);
+    for key in [
+        "feature_count",
+        "vertex_count",
+        "part_count",
+        "line_length_px",
+    ] {
+        assert!(x[key].is_number());
+        assert_eq!(x[key], y[key], "{key}");
+    }
+    for (metric, total) in [
+        (None, count),
+        (Some("--parts"), count),
+        (Some("--length"), 17),
+        (Some("--area"), 200),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(left)
+            .arg(right)
+            .args([
+                "--keys",
+                "kind",
+                "--by-zoom-value",
+                "--report-format",
+                "json",
+            ])
+            .args(metric)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let l = &report["sample"];
+        assert_eq!(
+            l["total"],
+            serde_json::json!([2 * total, 2 * total]),
+            "{metric:?}"
+        );
+        for z in ["0", "1"] {
+            assert_eq!(l["by_zoom"][z], serde_json::json!([total, total]));
+            let values = &l["by_zoom_value"][z]["kind"];
+            match metric {
+                Some("--area") => assert_eq!(values["area"], serde_json::json!([200, 200])),
+                Some("--length") => assert_eq!(values["line"], serde_json::json!([17, 17])),
+                _ => {
+                    assert_eq!(values.as_object().unwrap().len(), count as usize);
+                    for k in ["point", "line", "area"] {
+                        assert_eq!(values[k], serde_json::json!([1, 1]));
+                    }
+                    assert_eq!(values.get("remove").is_some(), count == 4);
+                }
+            }
+        }
+    }
 }
 
 #[test]

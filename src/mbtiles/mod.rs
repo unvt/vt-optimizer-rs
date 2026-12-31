@@ -146,7 +146,7 @@ fn build_histogram(
         bar
     };
     let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+    let bucket_size = range.div_ceil(buckets as u64);
     let tile_source = tiles_source_clause(&conn)?;
     let allow_column_chunk = sample.is_none() && tile_source == "tiles";
     let chunk_count = (rayon::current_num_threads() as u64)
@@ -259,12 +259,8 @@ fn build_histogram(
     let mut accum_bytes = 0u64;
     let limit_threshold = (max_tile_bytes as f64) * 0.9;
     for i in 0..buckets {
-        let b_min = min_len + bucket_size * i as u64;
-        let b_max = if i + 1 == buckets {
-            max_len
-        } else {
-            (min_len + bucket_size * (i as u64 + 1)).saturating_sub(1)
-        };
+        let (b_min, b_max) =
+            crate::mbtiles::algo::bucket_bounds(min_len, max_len, bucket_size, i, buckets);
         accum_count += counts[i];
         accum_bytes += bytes[i];
         let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
@@ -359,7 +355,7 @@ fn build_zoom_histograms(
     let mut configs: BTreeMap<u8, ZoomConfig> = BTreeMap::new();
     for (zoom, (min_len, max_len)) in zoom_minmax.iter() {
         let range = (max_len - min_len).max(1);
-        let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+        let bucket_size = range.div_ceil(buckets as u64);
         configs.insert(
             *zoom,
             ZoomConfig {
@@ -514,12 +510,13 @@ fn build_zoom_histograms(
         let mut accum_bytes = 0u64;
         let limit_threshold = (max_tile_bytes as f64) * 0.9;
         for i in 0..buckets {
-            let b_min = accum.min_len + accum.bucket_size * i as u64;
-            let b_max = if i + 1 == buckets {
-                accum.max_len
-            } else {
-                (accum.min_len + accum.bucket_size * (i as u64 + 1)).saturating_sub(1)
-            };
+            let (b_min, b_max) = crate::mbtiles::algo::bucket_bounds(
+                accum.min_len,
+                accum.max_len,
+                accum.bucket_size,
+                i,
+                buckets,
+            );
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
             let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
@@ -577,7 +574,7 @@ fn ensure_mbtiles_path(path: &Path) -> Result<()> {
     }
 }
 
-fn open_readonly_mbtiles(path: &Path) -> Result<Connection> {
+pub(crate) fn open_readonly_mbtiles(path: &Path) -> Result<Connection> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("failed to open mbtiles: {}", path.display()))
 }
@@ -615,6 +612,16 @@ fn apply_write_pragmas_with_cache(conn: &Connection, cache_mb: Option<u64>) -> R
 }
 
 fn supports_rowid(conn: &Connection, table: &str) -> Result<bool> {
+    // An ordinary column called rowid may contain NULLs or duplicate values.
+    if has_view(conn, table)?
+        || conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='rowid' COLLATE NOCASE)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
     let query = format!("SELECT rowid FROM {table} LIMIT 1",);
     match conn.query_row(&query, [], |_row| Ok(())) {
         Ok(_) => Ok(true),
@@ -1373,6 +1380,10 @@ enum TilesSchemaMode {
     MapImages,
 }
 
+pub(crate) fn create_flat_schema(conn: &Connection) -> Result<()> {
+    create_output_schema(conn, TilesSchemaMode::Tiles)
+}
+
 fn create_output_schema(conn: &Connection, mode: TilesSchemaMode) -> Result<()> {
     match mode {
         TilesSchemaMode::Tiles => {
@@ -1383,7 +1394,8 @@ fn create_output_schema(conn: &Connection, mode: TilesSchemaMode) -> Result<()> 
                     zoom_level INTEGER,
                     tile_column INTEGER,
                     tile_row INTEGER,
-                    tile_data BLOB
+                    tile_data BLOB,
+                    UNIQUE(zoom_level,tile_column,tile_row)
                 );
                 ",
             )
@@ -1397,10 +1409,11 @@ fn create_output_schema(conn: &Connection, mode: TilesSchemaMode) -> Result<()> 
                     zoom_level INTEGER,
                     tile_column INTEGER,
                     tile_row INTEGER,
-                    tile_id TEXT
+                    tile_id TEXT,
+                    UNIQUE(zoom_level,tile_column,tile_row)
                 );
                 CREATE TABLE images (
-                    tile_id TEXT,
+                    tile_id TEXT PRIMARY KEY,
                     tile_data BLOB
                 );
                 ",
@@ -1593,7 +1606,7 @@ pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_mbtiles_path(input)?;
     ensure_mbtiles_path(output)?;
     crate::format::ensure_distinct_output(input, output)?;
-    let input_conn = Connection::open(input)
+    let input_conn = open_readonly_mbtiles(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
     let staged = crate::archive_output::stage(output)?;
     let mut output_conn = Connection::open(&staged)
@@ -1644,7 +1657,7 @@ pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
         TilesSchemaMode::MapImages => {
             let mut stmt = input_conn
                 .prepare(
-                    "SELECT map.zoom_level, map.tile_column, map.tile_row, map.tile_id, images.tile_data FROM map JOIN images ON map.tile_id = images.tile_id ORDER BY map.zoom_level, map.tile_column, map.tile_row",
+                    "SELECT map.zoom_level, map.tile_column, map.tile_row, map.tile_id, images.tile_data FROM map LEFT JOIN images ON map.tile_id = images.tile_id ORDER BY map.zoom_level, map.tile_column, map.tile_row",
                 )
                 .context("prepare map/images")?;
             let mut rows = stmt.query([]).context("query map/images")?;
@@ -1660,7 +1673,7 @@ pub fn copy_mbtiles(input: &Path, output: &Path) -> Result<()> {
                 )
                 .context("insert map row")?;
                 tx.execute(
-                    "INSERT INTO images (tile_id, tile_data) VALUES (?1, ?2)",
+                    "INSERT INTO images (tile_id, tile_data) VALUES (?1, ?2) ON CONFLICT(tile_id) DO NOTHING",
                     params![tile_id, data],
                 )
                 .context("insert image row")?;
@@ -1684,7 +1697,7 @@ pub fn prune_mbtiles_layer_only(
     ensure_mbtiles_path(output)?;
     crate::format::ensure_distinct_output(input, output)?;
 
-    let input_conn = Connection::open(input)
+    let input_conn = open_readonly_mbtiles(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
     apply_read_pragmas_with_cache(&input_conn, options.read_cache_mb)?;
     let staged = crate::archive_output::stage(output)?;
@@ -1768,26 +1781,23 @@ pub fn prune_mbtiles_layer_only(
             Ok(stats)
         }));
     }
+    // Readers must see disconnection if the last worker fails with a full queue.
+    drop(rx_in);
     drop(tx_out);
 
-    let ranges = match schema_mode {
-        TilesSchemaMode::Tiles => rowid_ranges(&input_conn, "tiles", reader_count).ok(),
-        TilesSchemaMode::MapImages => rowid_ranges(&input_conn, "map", reader_count).ok(),
+    let table = match schema_mode {
+        TilesSchemaMode::Tiles => "tiles",
+        TilesSchemaMode::MapImages => "map",
     };
-    let rowid_available = match schema_mode {
-        TilesSchemaMode::Tiles => supports_rowid(&input_conn, "tiles")?,
-        TilesSchemaMode::MapImages => supports_rowid(&input_conn, "map")?,
-    };
-
-    let reader_handles = if rowid_available {
-        let ranges = ranges.unwrap_or_default();
+    let reader_handles = if supports_rowid(&input_conn, table)? {
+        let ranges = rowid_ranges(&input_conn, table, reader_count)?;
         let mut handles = Vec::with_capacity(ranges.len());
         for (start_rowid, end_rowid) in ranges {
             let tx_in = tx_in.clone();
             let input_path = input.to_path_buf();
             let read_cache_mb = options.read_cache_mb;
             handles.push(thread::spawn(move || -> Result<()> {
-                let input_conn = Connection::open(&input_path).with_context(|| {
+                let input_conn = open_readonly_mbtiles(&input_path).with_context(|| {
                     format!("failed to open input mbtiles: {}", input_path.display())
                 })?;
                 apply_read_pragmas_with_cache(&input_conn, read_cache_mb)?;
@@ -1823,7 +1833,7 @@ pub fn prune_mbtiles_layer_only(
                     TilesSchemaMode::MapImages => {
                         let mut stmt = input_conn
                             .prepare(
-                                "SELECT map.zoom_level, map.tile_column, map.tile_row, images.tile_data FROM map JOIN images ON map.tile_id = images.tile_id WHERE map.rowid BETWEEN ?1 AND ?2 ORDER BY map.rowid",
+                                "SELECT map.zoom_level, map.tile_column, map.tile_row, images.tile_data FROM map LEFT JOIN images ON map.tile_id = images.tile_id WHERE map.rowid BETWEEN ?1 AND ?2 ORDER BY map.rowid",
                             )
                             .context("prepare map/images scan")?;
                         let mut rows = stmt
@@ -1861,7 +1871,7 @@ pub fn prune_mbtiles_layer_only(
             let input_path = input.to_path_buf();
             let read_cache_mb = options.read_cache_mb;
             handles.push(thread::spawn(move || -> Result<()> {
-                let input_conn = Connection::open(&input_path).with_context(|| {
+                let input_conn = open_readonly_mbtiles(&input_path).with_context(|| {
                     format!("failed to open input mbtiles: {}", input_path.display())
                 })?;
                 apply_read_pragmas_with_cache(&input_conn, read_cache_mb)?;
@@ -1897,7 +1907,7 @@ pub fn prune_mbtiles_layer_only(
                     TilesSchemaMode::MapImages => {
                         let mut stmt = input_conn
                             .prepare(
-                                "SELECT map.zoom_level, map.tile_column, map.tile_row, images.tile_data FROM map JOIN images ON map.tile_id = images.tile_id WHERE map.zoom_level = ?1 ORDER BY map.zoom_level, map.tile_column, map.tile_row",
+                                "SELECT map.zoom_level, map.tile_column, map.tile_row, images.tile_data FROM map LEFT JOIN images ON map.tile_id = images.tile_id WHERE map.zoom_level = ?1 ORDER BY map.zoom_level, map.tile_column, map.tile_row",
                             )
                             .context("prepare map/images scan by zoom")?;
                         for zoom in zooms {
@@ -1933,25 +1943,19 @@ pub fn prune_mbtiles_layer_only(
     drop(tx_in);
 
     let mut stats = PruneStats::default();
-    for output in rx_out.iter() {
+    let written = rx_out.iter().try_for_each(|output| -> Result<()> {
         match output {
             TileOutput::Tiles { zoom, x, y, data } => {
                 tx.execute(
                     "INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                    (zoom as i64, x as i64, y as i64, data),
+                    (zoom, x, y, data),
                 )
                 .context("insert tile")?;
             }
-            TileOutput::MapImages {
-                zoom,
-                x,
-                y,
-                tile_id,
-                data,
-            } => {
+            TileOutput::MapImages { zoom, x, y, tile_id, data } => {
                 tx.execute(
                     "INSERT INTO map (zoom_level, tile_column, tile_row, tile_id) VALUES (?1, ?2, ?3, ?4)",
-                    (zoom as i64, x as i64, y as i64, tile_id.clone()),
+                    (zoom, x, y, &tile_id),
                 )
                 .context("insert map row")?;
                 tx.execute(
@@ -1961,21 +1965,33 @@ pub fn prune_mbtiles_layer_only(
                 .context("insert image row")?;
             }
         }
-    }
-
-    for handle in reader_handles {
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("reader thread panicked"))??;
-    }
-
+        Ok(())
+    });
+    // Stop senders on write failure, then join every thread before rollback or retry.
+    drop(rx_out);
+    let mut failure = written.err();
     for handle in worker_handles {
-        let worker_stats = handle
+        match handle
             .join()
-            .map_err(|_| anyhow::anyhow!("worker thread panicked"))??;
-        stats.merge(worker_stats);
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("worker thread panicked")))
+        {
+            Ok(delta) => stats.merge(delta),
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
     }
-
+    for handle in reader_handles {
+        if let Err(err) = handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("reader thread panicked")))
+        {
+            failure.get_or_insert(err);
+        }
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
     tx.commit().context("commit output")?;
     crate::archive_output::publish_mb(output_conn, staged, output)?;
     if apply_filters && stats.unknown_filters > 0 {
@@ -1997,8 +2013,10 @@ fn rowid_ranges(conn: &Connection, table: &str, readers: usize) -> Result<Vec<(i
     if max_rowid < min_rowid {
         return Ok(Vec::new());
     }
+    // A valid SQLite table may span the entire signed 64-bit range.
+    let (min_rowid, max_rowid) = (i128::from(min_rowid), i128::from(max_rowid));
     let total = max_rowid - min_rowid + 1;
-    let reader_count = readers.max(1) as i64;
+    let reader_count = readers.max(1) as i128;
     let chunk = (total + reader_count - 1) / reader_count;
     let mut ranges = Vec::new();
     for idx in 0..reader_count {
@@ -2007,7 +2025,7 @@ fn rowid_ranges(conn: &Connection, table: &str, readers: usize) -> Result<Vec<(i
             break;
         }
         let end = (start + chunk - 1).min(max_rowid);
-        ranges.push((start, end));
+        ranges.push((start.try_into()?, end.try_into()?));
     }
     Ok(ranges)
 }
@@ -2069,7 +2087,7 @@ pub fn simplify_mbtiles_tile(
     ensure_mbtiles_path(output)?;
     crate::format::ensure_distinct_output(input, output)?;
 
-    let input_conn = Connection::open(input)
+    let input_conn = open_readonly_mbtiles(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
     let staged = crate::archive_output::stage(output)?;
     let output_conn = Connection::open(&staged)

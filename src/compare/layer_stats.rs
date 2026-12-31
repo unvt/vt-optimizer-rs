@@ -102,6 +102,11 @@ struct Scan<'a> {
 
 const PAR_BATCH_SIZE: usize = 256;
 
+fn add_count(dst: &mut u64, n: u64) -> Result<()> {
+    *dst = dst.checked_add(n).context("layer statistic overflow")?;
+    Ok(())
+}
+
 fn merge_layers(
     dst: &mut BTreeMap<String, Layer>,
     src: BTreeMap<String, Layer>,
@@ -110,12 +115,12 @@ fn merge_layers(
 ) -> Result<()> {
     for (name, layer) in src {
         let out = dst.entry(name.clone()).or_default();
-        out.total[0] += layer.total[0];
-        out.total[1] += layer.total[1];
+        add_count(&mut out.total[0], layer.total[0])?;
+        add_count(&mut out.total[1], layer.total[1])?;
         for (&z, n) in &layer.by_zoom {
             let e = out.by_zoom.entry(z).or_default();
-            e[0] += n[0];
-            e[1] += n[1];
+            add_count(&mut e[0], n[0])?;
+            add_count(&mut e[1], n[1])?;
         }
         if let Some(db) = store {
             db.add(&name, &layer)?;
@@ -127,15 +132,15 @@ fn merge_layers(
                 let counts = dst.entry(key).or_default();
                 for (value, n) in values {
                     let e = counts.entry(value).or_default();
-                    e[0] += n[0];
-                    e[1] += n[1];
+                    add_count(&mut e[0], n[0])?;
+                    add_count(&mut e[1], n[1])?;
                 }
             }
         }
         for (v, n) in layer.by_value {
             let e = out.by_value.entry(v).or_default();
-            e[0] += n[0];
-            e[1] += n[1];
+            add_count(&mut e[0], n[0])?;
+            add_count(&mut e[1], n[1])?;
         }
         check_limit(&name, out, limit)?;
     }
@@ -464,26 +469,28 @@ impl Scan<'_> {
         let mut total = 0;
         for &(z, w) in &self.weights {
             let value = n.checked_mul(w).context("run total overflow")?;
-            l.by_zoom.entry(z).or_default()[self.side] += value;
-            total += value;
+            add_count(&mut l.by_zoom.entry(z).or_default()[self.side], value)?;
+            add_count(&mut total, value)?;
         }
-        l.total[self.side] += total;
+        add_count(&mut l.total[self.side], total)?;
         for (k, v) in attrs {
             self.key_buf.clear();
             let _ = write!(self.key_buf, "{k}={v}");
             if a.by_zoom_value {
                 for &(z, w) in &self.weights {
-                    l.by_zoom_value
+                    let entry = l
+                        .by_zoom_value
                         .entry(z)
                         .or_default()
                         .entry(k.clone())
                         .or_default()
                         .entry(v.clone())
-                        .or_default()[self.side] += n * w;
+                        .or_default();
+                    add_count(&mut entry[self.side], n * w)?;
                 }
             }
             if let Some(counts) = l.by_value.get_mut(&self.key_buf) {
-                counts[self.side] += total;
+                add_count(&mut counts[self.side], total)?;
             } else {
                 l.by_value.insert(self.key_buf.clone(), {
                     let mut c = [0u64; 2];
@@ -672,4 +679,20 @@ fn clipped_area_subtracts_holes_and_scales_extent() {
     );
     assert_eq!(polygon_area(&p, 512, false), 96.);
     assert_eq!(polygon_area(&p, 512, true), 196.);
+}
+
+#[test]
+fn reject_aggregate_overflow() {
+    let mut layers = BTreeMap::new();
+    let layer = |n| {
+        BTreeMap::from([(
+            "poi".to_string(),
+            Layer {
+                total: [n, 0],
+                ..Default::default()
+            },
+        )])
+    };
+    merge_layers(&mut layers, layer(u64::MAX), None, None).unwrap();
+    assert!(merge_layers(&mut layers, layer(1), None, None).is_err());
 }

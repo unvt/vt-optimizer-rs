@@ -3,6 +3,10 @@ use std::{fs::File, io::Write, path::Path, process::Command};
 use vt_optimizer::pmtiles::{Entry, build_header, encode_directory, write_header};
 
 fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
+    archive_typed(path, start, run, data, leaf, 6);
+}
+
+fn archive_typed(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool, tile_type: u8) {
     let mut dir = encode_directory(&[Entry {
         tile_id: start,
         run_length: run,
@@ -23,7 +27,7 @@ fn archive(path: &Path, start: u64, run: u32, data: &[u8], leaf: bool) {
     }
     let mut h = build_header(dir.len() as u64, data.len() as u64, 1, 0, 1);
     h.n_addressed_tiles = run.into();
-    h.tile_type = 6;
+    h.tile_type = tile_type;
     h.leaf_offset = h.data_offset;
     h.leaf_length = leaves.len() as u64;
     h.data_offset += h.leaf_length;
@@ -148,6 +152,106 @@ fn top_tiles_ranks_split_roads_and_distinguishes_missing_coordinates() {
     assert_eq!(top["only_b"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn top_tiles_orders_signed_deltas_and_separates_zero_from_missing() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    fn write_counts(path: &Path, counts: &[(u64, usize)]) {
+        let mut data = vec![];
+        let mut entries = vec![];
+        for &(tile_id, count) in counts {
+            // A tile containing only water measures zero roads, unlike a missing tile.
+            let mut layer =
+                TileLayer::builder(if count == 0 { "water" } else { "roads" }, 256).unwrap();
+            for i in 0..count.max(1) {
+                layer
+                    .feature(geo_types::Point::new(i as i32 + 10, 10).into())
+                    .finish()
+                    .unwrap();
+            }
+            let bytes = layer
+                .finish()
+                .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+                .unwrap();
+            entries.push(Entry {
+                tile_id,
+                run_length: 1,
+                offset: data.len() as u64,
+                length: bytes.len() as u32,
+            });
+            data.extend(bytes);
+        }
+        let root = encode_directory(&entries).unwrap();
+        let mut h = build_header(
+            root.len() as u64,
+            data.len() as u64,
+            entries.len() as u64,
+            2,
+            2,
+        );
+        h.tile_type = 6;
+        let mut f = File::create(path).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&data).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    write_counts(
+        &a,
+        &[(5, 1), (6, 0), (7, 7), (8, 4), (9, 1), (10, 3), (11, 8)],
+    );
+    write_counts(
+        &b,
+        &[(5, 2), (6, 4), (7, 1), (8, 0), (9, 5), (10, 3), (12, 9)],
+    );
+    for (limit, ids) in [("3", vec![7, 6, 8]), ("10", vec![7, 6, 8, 9, 5])] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args([
+                "--layers",
+                "roads",
+                "--top-tiles",
+                limit,
+                "--report-format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let top = &report["roads"]["top_tiles"];
+        let common = top["common"].as_array().unwrap();
+        assert_eq!(
+            common
+                .iter()
+                .map(|r| r["tile_id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(common[0]["delta"], -6);
+        assert_eq!(common[1]["a"], 0);
+        assert_eq!(common[1]["delta"], 4);
+        assert_eq!(common[2]["b"], 0);
+        assert_eq!(common[2]["delta"], -4);
+        for (group, id, missing, delta) in [("only_a", 11, "b", -8), ("only_b", 12, "a", 9)] {
+            let row = &top[group][0];
+            assert_eq!(row["tile_id"], id);
+            assert_eq!(row.get(missing), Some(&Value::Null));
+            assert_eq!(row["delta"], delta);
+        }
+    }
+}
+
 fn compare(a: &Path, b: &Path, args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
         .arg("compare")
@@ -186,6 +290,70 @@ fn compare_aligns_runs_across_zoom_and_leaf_boundaries() {
     assert_eq!(z["total"]["only_a"], 1);
     assert_eq!(z["largest_changes"], serde_json::json!([]));
     assert!(z["by_zoom"].get("0").is_none());
+}
+
+#[test]
+fn compare_swap_exchanges_sides_and_negates_changes() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    for (file, start, run, n) in [(&a, 0, 4, 1), (&b, 2, 3, 3)] {
+        let mut layer = TileLayer::builder("roads", 256).unwrap();
+        for y in 1..=n {
+            layer
+                .feature(geo_types::LineString::from(vec![(1, y), (4, y + 4)]).into())
+                .finish()
+                .unwrap();
+        }
+        let bytes = layer
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        archive(file, start, run, &bytes, start == 0);
+    }
+    let args = ["--include-layer-list", "--parts", "--length"];
+    let ab = compare(&a, &b, &args);
+    let ba = compare(&b, &a, &args);
+    assert_eq!(ab["only_a_examples"], ba["only_b_examples"]);
+    assert_eq!(ab["only_b_examples"], ba["only_a_examples"]);
+    let swapped = |x: &Value, y: &Value, fields: &[&str]| {
+        for field in fields {
+            let a = format!("{field}_a");
+            let b = format!("{field}_b");
+            assert!(x[&a].is_number() && x[&b].is_number());
+            assert_eq!(x[&a], y[&b]);
+            assert_eq!(x[&b], y[&a]);
+        }
+    };
+    for (x, y) in [
+        (&ab["total"], &ba["total"]),
+        (&ab["by_zoom"]["0"], &ba["by_zoom"]["0"]),
+        (&ab["by_zoom"]["1"], &ba["by_zoom"]["1"]),
+    ] {
+        swapped(x, y, &["tiles", "only", "bytes"]);
+        assert_eq!(x["common"], y["common"]);
+    }
+    swapped(
+        &ab["layers"]["roads"],
+        &ba["layers"]["roads"],
+        &["features", "vertices", "parts", "line_length_px"],
+    );
+    let changes = ab["largest_changes"].as_array().unwrap();
+    let reverse = ba["largest_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes.len(), reverse.len());
+    for (x, y) in changes.iter().zip(reverse) {
+        assert_eq!(x["tile"], y["tile"]);
+        swapped(x, y, &["bytes"]);
+        let delta = x["bytes_b"].as_i64().unwrap() - x["bytes_a"].as_i64().unwrap();
+        assert_ne!(delta, 0);
+        assert_eq!(x["delta_bytes"], delta);
+        assert_eq!(y["delta_bytes"], -delta);
+    }
 }
 
 #[test]
@@ -258,6 +426,156 @@ fn layer_report(file: &Path, flags: &[&str]) -> Value {
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     serde_json::from_slice::<Value>(&r.stdout).unwrap()["file_layers"][0].clone()
+}
+
+#[test]
+fn mvt_mlt_parity_before_and_after_style_filtering() {
+    use geo_types::{Geometry, LineString, Point, Polygon};
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    use vt_optimizer::{pmtiles::prune_pmtiles_layer_only, style::read_style};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(format!("{name}.pmtiles"));
+    let a = path("mvt");
+    let b = path("mlt");
+    let mut tile = mvt::Tile::new(256);
+    let mut mvt = tile.create_layer("sample");
+    let mut mlt = TileLayer::builder("sample", 256).unwrap();
+    let kind = mlt.add_property("kind", PropKind::Str).unwrap();
+    let shapes = |coords: &[(i32, i32)]| {
+        let ints = LineString::from(coords.to_vec());
+        let floats = LineString::from(
+            coords
+                .iter()
+                .map(|&(x, y)| (x as f32, y as f32))
+                .collect::<Vec<_>>(),
+        );
+        (ints, floats)
+    };
+    let (li, lf) = shapes(&[(10, 10), (13, 14), (25, 14)]);
+    let (ri, rf) = shapes(&[(10, 10), (30, 10), (30, 20), (10, 20), (10, 10)]);
+    for (value, ints, floats) in [
+        (
+            "point",
+            Geometry::Point(Point::new(5, 5)),
+            Geometry::Point(Point::new(5., 5.)),
+        ),
+        ("line", Geometry::LineString(li), Geometry::LineString(lf)),
+        (
+            "area",
+            Geometry::Polygon(Polygon::new(ri, vec![])),
+            Geometry::Polygon(Polygon::new(rf, vec![])),
+        ),
+        (
+            "remove",
+            Geometry::Point(Point::new(8, 9)),
+            Geometry::Point(Point::new(8., 9.)),
+        ),
+    ] {
+        let mut f = mvt.into_feature(vt_optimizer::mbtiles::encode_geometry(&floats).unwrap());
+        f.add_tag_string("kind", value);
+        mvt = f.into_layer();
+        let mut f = mlt.feature(ints);
+        f.property(kind, PropValue::Str(Some(value.into())))
+            .unwrap();
+        f.finish().unwrap();
+    }
+    tile.add_layer(mvt).unwrap();
+    archive_typed(&a, 0, 2, &tile.to_bytes().unwrap(), false, 1);
+    archive(
+        &b,
+        0,
+        2,
+        &mlt.finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap(),
+        true,
+    );
+    let style_path = dir.path().join("style.json");
+    std::fs::write(
+        &style_path,
+        r#"{"layers":[{"source":"osm","source-layer":"sample","filter":["!=","kind","remove"]}]}"#,
+    )
+    .unwrap();
+    let style = read_style(&style_path).unwrap();
+    let c = path("filtered-mvt");
+    let d = path("filtered-mlt");
+    for (input, output) in [(&a, &c), (&b, &d)] {
+        let stats = prune_pmtiles_layer_only(input, output, &style, true, false).unwrap();
+        assert_eq!(
+            stats.removed_features_by_zoom,
+            std::collections::BTreeMap::from([(0, 1), (1, 1)])
+        );
+    }
+    for (left, right, count) in [(&a, &b, 4), (&c, &d, 3)] {
+        assert_format_parity(left, right, count);
+    }
+}
+
+// The shared run covers one coordinate each at z0 and z1.
+// The line has length 5 + 12 and the rectangle covers 20 x 10 pixels.
+fn assert_format_parity(left: &Path, right: &Path, count: i32) {
+    let x = layer_report(left, &["--parts", "--length"]);
+    let y = layer_report(right, &["--parts", "--length"]);
+    for key in [
+        "feature_count",
+        "vertex_count",
+        "part_count",
+        "line_length_px",
+    ] {
+        assert!(x[key].is_number());
+        assert_eq!(x[key], y[key], "{key}");
+    }
+    for (metric, total) in [
+        (None, count),
+        (Some("--parts"), count),
+        (Some("--length"), 17),
+        (Some("--area"), 200),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(left)
+            .arg(right)
+            .args([
+                "--keys",
+                "kind",
+                "--by-zoom-value",
+                "--report-format",
+                "json",
+            ])
+            .args(metric)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let l = &report["sample"];
+        assert_eq!(
+            l["total"],
+            serde_json::json!([2 * total, 2 * total]),
+            "{metric:?}"
+        );
+        for z in ["0", "1"] {
+            assert_eq!(l["by_zoom"][z], serde_json::json!([total, total]));
+            let values = &l["by_zoom_value"][z]["kind"];
+            match metric {
+                Some("--area") => assert_eq!(values["area"], serde_json::json!([200, 200])),
+                Some("--length") => assert_eq!(values["line"], serde_json::json!([17, 17])),
+                _ => {
+                    assert_eq!(values.as_object().unwrap().len(), count as usize);
+                    for k in ["point", "line", "area"] {
+                        assert_eq!(values[k], serde_json::json!([1, 1]));
+                    }
+                    assert_eq!(values.get("remove").is_some(), count == 4);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -498,4 +816,206 @@ fn layer_stats_selects_multiple_named_layers() {
     assert_eq!(result.as_object().unwrap().len(), 2);
     assert!(result.get("sea").is_none());
     assert_eq!(run("missing"), serde_json::json!({}));
+}
+
+#[test]
+fn spill_matches_memory_across_batches_with_unicode_and_empty_strings() {
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("names.pmtiles");
+    let special = [
+        "",
+        "東京🌏",
+        "k=v=x",
+        "a\"b\\c\nd",
+        "'sql'",
+        "é",
+        "e\u{301}",
+    ];
+    let mut entries = vec![];
+    let mut data = vec![];
+    // Cross the 256-entry boundary with repeated names and 2,056 unique names.
+    for i in 0..257 {
+        let mut layer = TileLayer::builder("poi", 256).unwrap();
+        let key = layer.add_property("name", PropKind::Str).unwrap();
+        for name in special
+            .iter()
+            .map(|s| s.to_string())
+            .chain((0..8).map(|j| format!("id={i}/{j}")))
+        {
+            let mut feature = layer.feature(geo_types::Point::new(5, 6).into());
+            feature
+                .property(key, PropValue::Str(Some(name.into())))
+                .unwrap();
+            feature.finish().unwrap();
+        }
+        let bytes = layer
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        entries.push(Entry {
+            tile_id: 341 + i,
+            run_length: 1,
+            length: bytes.len() as u32,
+            offset: data.len() as u64,
+        });
+        data.extend(bytes);
+    }
+    let root = encode_directory(&entries).unwrap();
+    let mut h = build_header(
+        root.len() as u64,
+        data.len() as u64,
+        entries.len() as u64,
+        5,
+        5,
+    );
+    h.tile_type = 6;
+    let mut f = File::create(&path).unwrap();
+    write_header(&f, &h).unwrap();
+    f.write_all(&root).unwrap();
+    f.write_all(&data).unwrap();
+    drop(f);
+    let run = |spill: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"));
+        cmd.arg("layer-stats").arg(&path).arg(&path).args([
+            "--keys",
+            "name",
+            "--by-zoom-value",
+            "--report-format",
+            "json",
+        ]);
+        if spill {
+            cmd.arg("--spill-values");
+        }
+        let r = cmd.output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        r.stdout
+    };
+    let bytes = run(true);
+    assert!(
+        bytes == run(false),
+        "SQLite output differs from in-memory output"
+    );
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    let poi = &report["poi"];
+    let names = &poi["by_zoom_value"]["5"]["name"];
+    assert_eq!(names.as_object().unwrap().len(), 2056 + special.len());
+    for v in special {
+        assert_eq!(names[v], serde_json::json!([257, 257]));
+        assert_eq!(poi["by_value"][format!("name={v}")], names[v]);
+    }
+    assert_eq!(names["id=256/7"], serde_json::json!([1, 1]));
+}
+
+#[test]
+fn parallel_reports_match_across_batch_and_zoom_boundaries() {
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let expanded = dir.path().join("expanded.pmtiles");
+    let shared = dir.path().join("shared.pmtiles");
+    let mut layer = TileLayer::builder("roads", 256).unwrap();
+    let key = layer.add_property("kind", PropKind::Str).unwrap();
+    let mut feature = layer.feature(geo_types::LineString::from(vec![(1, 1), (4, 5)]).into());
+    feature
+        .property(key, PropValue::Str(Some("path".into())))
+        .unwrap();
+    feature.finish().unwrap();
+    let bytes = layer
+        .finish()
+        .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+        .unwrap();
+    // z4 starts at ID 85 and has exactly 256 coordinates, one full batch.
+    for n in [255u32, 256, 257, 513] {
+        let entries = (0..n)
+            .map(|i| Entry {
+                tile_id: 85 + u64::from(i),
+                offset: u64::from(i) * bytes.len() as u64,
+                length: bytes.len() as u32,
+                run_length: 1,
+            })
+            .collect::<Vec<_>>();
+        let root = encode_directory(&entries).unwrap();
+        let max_zoom = if n > 256 { 5 } else { 4 };
+        let mut h = build_header(
+            root.len() as u64,
+            bytes.len() as u64 * u64::from(n),
+            n.into(),
+            4,
+            max_zoom,
+        );
+        h.tile_type = 6;
+        let mut f = File::create(&expanded).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&bytes.repeat(n as usize)).unwrap();
+        drop(f);
+
+        let root = encode_directory(&[Entry {
+            tile_id: 85,
+            offset: 0,
+            length: bytes.len() as u32,
+            run_length: n,
+        }])
+        .unwrap();
+        let mut h = build_header(root.len() as u64, bytes.len() as u64, 1, 4, max_zoom);
+        h.tile_type = 6;
+        h.n_addressed_tiles = n.into();
+        let mut f = File::create(&shared).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&bytes).unwrap();
+        drop(f);
+
+        let run = |cmd: &str, flags: &[&str]| {
+            let execute = |threads: &str| {
+                let r = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+                    .env("RAYON_NUM_THREADS", threads)
+                    .arg(cmd)
+                    .arg(&expanded)
+                    .arg(&shared)
+                    .args(flags)
+                    .args(["--report-format", "json"])
+                    .output()
+                    .unwrap();
+                assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+                r.stdout
+            };
+            let single = execute("1");
+            assert!(
+                single == execute("4"),
+                "{cmd} changed with thread count for {n} entries"
+            );
+            serde_json::from_slice::<Value>(&single).unwrap()
+        };
+        let stats = run(
+            "layer-stats",
+            &["--length", "--by-zoom-value", "--keys", "kind"],
+        );
+        let roads = &stats["roads"];
+        let pair = |count: u32| serde_json::json!([5 * count, 5 * count]);
+        assert_eq!(roads["total"], pair(n));
+        assert_eq!(
+            roads["by_zoom_value"]["4"]["kind"]["path"],
+            pair(n.min(256))
+        );
+        if n > 256 {
+            assert_eq!(roads["by_zoom_value"]["5"]["kind"]["path"], pair(n - 256));
+        } else {
+            assert!(roads["by_zoom"].get("5").is_none());
+        }
+        let diff = run("compare", &["--include-layer-list", "--parts", "--length"]);
+        assert_eq!(diff["total"]["common"], n);
+        let roads = &diff["layers"]["roads"];
+        for side in ["a", "b"] {
+            assert_eq!(roads[format!("features_{side}")], n);
+            assert_eq!(roads[format!("parts_{side}")], n);
+            assert_eq!(roads[format!("line_length_px_{side}")], 5. * f64::from(n));
+        }
+    }
 }

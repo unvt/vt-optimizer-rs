@@ -16,37 +16,43 @@ impl Store {
         db.execute_batch(
             "PRAGMA cache_size=-4096;
  CREATE TABLE counts(layer TEXT,z INTEGER,k TEXT,v TEXT,a INTEGER,b INTEGER,
+ ah INTEGER CHECK(ah BETWEEN 0 AND 4294967295),
+ bh INTEGER CHECK(bh BETWEEN 0 AND 4294967295),
  PRIMARY KEY(layer,z,k,v)) WITHOUT ROWID, STRICT;
  BEGIN",
         )?;
         Ok(Self { db })
     }
     pub(super) fn add(&self, name: &str, l: &Layer) -> Result<()> {
+        // SQLite INTEGER is signed. Store two 32-bit limbs per count. The sums
+        // fit in i64 and the high-limb constraints reject overflow past u64::MAX.
         let mut stmt = self.db.prepare_cached(
-            "INSERT INTO counts VALUES(?,?,?,?,?,?)
- ON CONFLICT(layer,z,k,v) DO UPDATE SET a=a+excluded.a,b=b+excluded.b",
+            "INSERT INTO counts VALUES(?,?,?,?,?,?,?,?)
+             ON CONFLICT(layer,z,k,v) DO UPDATE SET
+             ah=ah+excluded.ah+((a+excluded.a)>>32),
+             bh=bh+excluded.bh+((b+excluded.b)>>32),
+             a=(a+excluded.a)&4294967295, b=(b+excluded.b)&4294967295",
         )?;
-        for (v, [a, b]) in &l.by_value {
+        let mut add = |z: i32, k: &str, v: &str, [a, b]: [u64; 2]| -> Result<()> {
             stmt.execute(params![
                 name,
-                -1,
-                "",
+                z,
+                k,
                 v,
-                i64::try_from(*a)?,
-                i64::try_from(*b)?
+                a as u32,
+                b as u32,
+                (a >> 32) as u32,
+                (b >> 32) as u32
             ])?;
+            Ok(())
+        };
+        for (v, &n) in &l.by_value {
+            add(-1, "", v, n)?;
         }
-        for (z, keys) in &l.by_zoom_value {
+        for (&z, keys) in &l.by_zoom_value {
             for (k, values) in keys {
-                for (v, [a, b]) in values {
-                    stmt.execute(params![
-                        name,
-                        z,
-                        k,
-                        v,
-                        i64::try_from(*a)?,
-                        i64::try_from(*b)?
-                    ])?;
+                for (v, &n) in values {
+                    add(i32::from(z), k, v, n)?;
                 }
             }
         }
@@ -116,17 +122,16 @@ impl Store {
 struct Values<'a>(&'a Store, &'a str, i32, String);
 impl Values<'_> {
     fn visit(&self, mut f: impl FnMut(&str, [u64; 2]) -> Result<()>) -> Result<()> {
-        let mut stmt = self
-            .0
-            .db
-            .prepare_cached("SELECT v,a,b FROM counts WHERE layer=? AND z=? AND k=? ORDER BY v")?;
+        let mut stmt = self.0.db.prepare_cached(
+            "SELECT v,a,b,ah,bh FROM counts WHERE layer=? AND z=? AND k=? ORDER BY v",
+        )?;
         let mut rows = stmt.query(params![self.1, self.2, self.3])?;
         while let Some(row) = rows.next()? {
             f(
                 row.get_ref(0)?.as_str()?,
                 [
-                    row.get::<_, i64>(1)?.try_into()?,
-                    row.get::<_, i64>(2)?.try_into()?,
+                    u64::from(row.get::<_, u32>(1)?) | (u64::from(row.get::<_, u32>(3)?) << 32),
+                    u64::from(row.get::<_, u32>(2)?) | (u64::from(row.get::<_, u32>(4)?) << 32),
                 ],
             )?;
         }
@@ -142,5 +147,30 @@ impl Serialize for Values<'_> {
         })
         .map_err(S::Error::custom)?;
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unsigned_counters_round_trip_and_carry() {
+        let store = Store::open().unwrap();
+        for n in [[u64::MAX - 1, i64::MAX as u64], [1, 1]] {
+            let mut l = Layer::default();
+            l.by_value.insert("name=".into(), n);
+            store.add("a", &l).unwrap();
+        }
+        let mut values = Vec::new();
+        Values(&store, "a", -1, String::new())
+            .visit(|_, n| {
+                values.push(n);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(values, [[u64::MAX, 1 << 63]]);
+        let mut too_many = Layer::default();
+        too_many.by_value.insert("name=".into(), [1, 0]);
+        assert!(store.add("a", &too_many).is_err());
     }
 }

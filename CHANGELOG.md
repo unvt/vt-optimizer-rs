@@ -8,6 +8,8 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-01
+
 ### Fixed
 - Reject overlong and overflowing varints in PMTiles directories and MLT layer prefixes instead of panicking or wrapping.
 - Preserve valid uncompressed PMTiles directories beginning with the gzip signature.

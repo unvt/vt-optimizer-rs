@@ -1049,3 +1049,59 @@ fn copy_rejects_leaf_pointer_outside_leaf_section() {
     let err = pmtiles_to_mbtiles(&input, &input.with_extension("mbtiles")).unwrap_err();
     assert!(err.to_string().contains("outside section"));
 }
+
+#[test]
+fn mvt_zoom_run_applies_style_and_weights_removed_features() {
+    use vt_optimizer::pmtiles::{
+        Entry, build_header, encode_directory, prune_pmtiles_with_options, read_directory_section,
+        read_header, write_header,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("shared.pmtiles");
+    let style = dir.path().join("style.json");
+    fs::write(
+        &style,
+        r#"{"layers":[{"source":"osm","source-layer":"roads","minzoom":1}]}"#,
+    )
+    .unwrap();
+    let style = read_style(&style).unwrap();
+    let data = create_layer_tile();
+    // One z0 tile and three z1 tiles share both roads and buildings.
+    let root = encode_directory(&[Entry {
+        tile_id: 0,
+        run_length: 4,
+        offset: 0,
+        length: data.len() as u32,
+    }])
+    .unwrap();
+    let mut h = build_header(root.len() as u64, data.len() as u64, 1, 0, 1);
+    h.n_addressed_tiles = 4;
+    let mut f = File::create(&input).unwrap();
+    write_header(&f, &h).unwrap();
+    f.write_all(&root).unwrap();
+    f.write_all(&data).unwrap();
+    drop(f);
+    for drop_empty in [false, true] {
+        let out = dir.path().join(format!("out-{drop_empty}.pmtiles"));
+        let stats =
+            prune_pmtiles_with_options(&input, &out, &style, false, true, drop_empty).unwrap();
+        assert_eq!(
+            stats.removed_features_by_zoom,
+            std::collections::BTreeMap::from([(0, 2), (1, 3)])
+        );
+        let f = File::open(out).unwrap();
+        let h = read_header(&f).unwrap();
+        let entries = read_directory_section(&f, &h, h.root_offset, h.root_length).unwrap();
+        let runs = entries
+            .iter()
+            .map(|e| (e.tile_id, e.run_length))
+            .collect::<Vec<_>>();
+        if drop_empty {
+            assert_eq!(runs, [(1, 3)]);
+            assert_eq!((h.min_zoom, h.max_zoom, h.n_addressed_tiles), (1, 1, 3));
+        } else {
+            assert_eq!(runs, [(0, 1), (1, 3)]);
+            assert_eq!((h.min_zoom, h.max_zoom, h.n_addressed_tiles), (0, 1, 4));
+        }
+    }
+}

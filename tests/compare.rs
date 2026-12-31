@@ -148,6 +148,106 @@ fn top_tiles_ranks_split_roads_and_distinguishes_missing_coordinates() {
     assert_eq!(top["only_b"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn top_tiles_orders_signed_deltas_and_separates_zero_from_missing() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    fn write_counts(path: &Path, counts: &[(u64, usize)]) {
+        let mut data = vec![];
+        let mut entries = vec![];
+        for &(tile_id, count) in counts {
+            // A tile containing only water measures zero roads, unlike a missing tile.
+            let mut layer =
+                TileLayer::builder(if count == 0 { "water" } else { "roads" }, 256).unwrap();
+            for i in 0..count.max(1) {
+                layer
+                    .feature(geo_types::Point::new(i as i32 + 10, 10).into())
+                    .finish()
+                    .unwrap();
+            }
+            let bytes = layer
+                .finish()
+                .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+                .unwrap();
+            entries.push(Entry {
+                tile_id,
+                run_length: 1,
+                offset: data.len() as u64,
+                length: bytes.len() as u32,
+            });
+            data.extend(bytes);
+        }
+        let root = encode_directory(&entries).unwrap();
+        let mut h = build_header(
+            root.len() as u64,
+            data.len() as u64,
+            entries.len() as u64,
+            2,
+            2,
+        );
+        h.tile_type = 6;
+        let mut f = File::create(path).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&data).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    write_counts(
+        &a,
+        &[(5, 1), (6, 0), (7, 7), (8, 4), (9, 1), (10, 3), (11, 8)],
+    );
+    write_counts(
+        &b,
+        &[(5, 2), (6, 4), (7, 1), (8, 0), (9, 5), (10, 3), (12, 9)],
+    );
+    for (limit, ids) in [("3", vec![7, 6, 8]), ("10", vec![7, 6, 8, 9, 5])] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+            .arg("layer-stats")
+            .arg(&a)
+            .arg(&b)
+            .args([
+                "--layers",
+                "roads",
+                "--top-tiles",
+                limit,
+                "--report-format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let top = &report["roads"]["top_tiles"];
+        let common = top["common"].as_array().unwrap();
+        assert_eq!(
+            common
+                .iter()
+                .map(|r| r["tile_id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(common[0]["delta"], -6);
+        assert_eq!(common[1]["a"], 0);
+        assert_eq!(common[1]["delta"], 4);
+        assert_eq!(common[2]["b"], 0);
+        assert_eq!(common[2]["delta"], -4);
+        for (group, id, missing, delta) in [("only_a", 11, "b", -8), ("only_b", 12, "a", 9)] {
+            let row = &top[group][0];
+            assert_eq!(row["tile_id"], id);
+            assert_eq!(row.get(missing), Some(&Value::Null));
+            assert_eq!(row["delta"], delta);
+        }
+    }
+}
+
 fn compare(a: &Path, b: &Path, args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
         .arg("compare")

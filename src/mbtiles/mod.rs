@@ -667,6 +667,22 @@ pub fn inspect_mbtiles(path: &Path) -> Result<MbtilesReport> {
 pub fn inspect_mbtiles_with_options(path: &Path, options: InspectOptions) -> Result<MbtilesReport> {
     inspect_mbtiles_with_counts(path, options, CountOptions::default())
 }
+
+/// Read the metadata and one tile's summary without scanning the archive.
+/// The archive-wide statistics in the report are left empty.
+pub fn inspect_mbtiles_tile(
+    path: &Path,
+    coord: TileCoord,
+    layers: &[String],
+) -> Result<MbtilesReport> {
+    ensure_mbtiles_path(path)?;
+    let conn = open_readonly_mbtiles(path)?;
+    apply_read_pragmas(&conn)?;
+    let metadata = read_metadata(&conn)?;
+    let summary = build_tile_summary(&conn, coord, layers)?;
+    Ok(MbtilesReport::for_tile(metadata, summary))
+}
+
 pub fn inspect_mbtiles_with_counts(
     path: &Path,
     options: InspectOptions,

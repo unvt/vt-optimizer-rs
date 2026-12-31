@@ -72,6 +72,9 @@ tiles and aggregate feature, vertex and distinct property counts. Use
 `--tile z/x/y --summary` for a single XYZ tile. MLT is supported in
 PMTiles only.
 
+On large archives, use `-z -x -y`, or add `--stats tile_summary`, to read only
+that tile. Other reports include archive-wide statistics and scan every entry.
+
 ```bash
 vt-optimizer inspect kanto-mlt.pmtiles --include-layer-list
 vt-optimizer inspect asakusa-mlt.pmtiles --tile 14/14554/6449 --summary --layers buildings --report-format json

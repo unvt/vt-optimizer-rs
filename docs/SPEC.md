@@ -105,6 +105,7 @@ MVT の属性を再構築する際はキー名順で書き出す。同じスタ�
 * `inspect`、`compare`、`layer-stats`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
+* `inspect` の出力が単一タイルの集計とメタデータだけになる場合（`-z -x -y` の text 出力、`--stats tile_summary` など）、PMTiles と MBTiles のどちらでもアーカイブ全体を走査せず、対象タイルだけを読む。アーカイブ全体の統計を含む出力（`--stats` で絞らない JSON / NDJSON など）では従来どおり走査する。
 * MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換は対象外。
 
 

@@ -909,3 +909,113 @@ fn spill_matches_memory_across_batches_with_unicode_and_empty_strings() {
     }
     assert_eq!(names["id=256/7"], serde_json::json!([1, 1]));
 }
+
+#[test]
+fn parallel_reports_match_across_batch_and_zoom_boundaries() {
+    use mlt_core::{
+        PropKind, PropValue, TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let expanded = dir.path().join("expanded.pmtiles");
+    let shared = dir.path().join("shared.pmtiles");
+    let mut layer = TileLayer::builder("roads", 256).unwrap();
+    let key = layer.add_property("kind", PropKind::Str).unwrap();
+    let mut feature = layer.feature(geo_types::LineString::from(vec![(1, 1), (4, 5)]).into());
+    feature
+        .property(key, PropValue::Str(Some("path".into())))
+        .unwrap();
+    feature.finish().unwrap();
+    let bytes = layer
+        .finish()
+        .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+        .unwrap();
+    // z4 starts at ID 85 and has exactly 256 coordinates, one full batch.
+    for n in [255u32, 256, 257, 513] {
+        let entries = (0..n)
+            .map(|i| Entry {
+                tile_id: 85 + u64::from(i),
+                offset: u64::from(i) * bytes.len() as u64,
+                length: bytes.len() as u32,
+                run_length: 1,
+            })
+            .collect::<Vec<_>>();
+        let root = encode_directory(&entries).unwrap();
+        let max_zoom = if n > 256 { 5 } else { 4 };
+        let mut h = build_header(
+            root.len() as u64,
+            bytes.len() as u64 * u64::from(n),
+            n.into(),
+            4,
+            max_zoom,
+        );
+        h.tile_type = 6;
+        let mut f = File::create(&expanded).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&bytes.repeat(n as usize)).unwrap();
+        drop(f);
+
+        let root = encode_directory(&[Entry {
+            tile_id: 85,
+            offset: 0,
+            length: bytes.len() as u32,
+            run_length: n,
+        }])
+        .unwrap();
+        let mut h = build_header(root.len() as u64, bytes.len() as u64, 1, 4, max_zoom);
+        h.tile_type = 6;
+        h.n_addressed_tiles = n.into();
+        let mut f = File::create(&shared).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&bytes).unwrap();
+        drop(f);
+
+        let run = |cmd: &str, flags: &[&str]| {
+            let execute = |threads: &str| {
+                let r = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+                    .env("RAYON_NUM_THREADS", threads)
+                    .arg(cmd)
+                    .arg(&expanded)
+                    .arg(&shared)
+                    .args(flags)
+                    .args(["--report-format", "json"])
+                    .output()
+                    .unwrap();
+                assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+                r.stdout
+            };
+            let single = execute("1");
+            assert!(
+                single == execute("4"),
+                "{cmd} changed with thread count for {n} entries"
+            );
+            serde_json::from_slice::<Value>(&single).unwrap()
+        };
+        let stats = run(
+            "layer-stats",
+            &["--length", "--by-zoom-value", "--keys", "kind"],
+        );
+        let roads = &stats["roads"];
+        let pair = |count: u32| serde_json::json!([5 * count, 5 * count]);
+        assert_eq!(roads["total"], pair(n));
+        assert_eq!(
+            roads["by_zoom_value"]["4"]["kind"]["path"],
+            pair(n.min(256))
+        );
+        if n > 256 {
+            assert_eq!(roads["by_zoom_value"]["5"]["kind"]["path"], pair(n - 256));
+        } else {
+            assert!(roads["by_zoom"].get("5").is_none());
+        }
+        let diff = run("compare", &["--include-layer-list", "--parts", "--length"]);
+        assert_eq!(diff["total"]["common"], n);
+        let roads = &diff["layers"]["roads"];
+        for side in ["a", "b"] {
+            assert_eq!(roads[format!("features_{side}")], n);
+            assert_eq!(roads[format!("parts_{side}")], n);
+            assert_eq!(roads[format!("line_length_px_{side}")], 5. * f64::from(n));
+        }
+    }
+}

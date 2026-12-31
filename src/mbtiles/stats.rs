@@ -37,6 +37,37 @@ pub struct MbtilesReport {
     pub top_tile_summaries: Vec<TileSummary>,
 }
 
+impl MbtilesReport {
+    /// Report for a single tile. Archive-wide statistics stay empty.
+    pub(crate) fn for_tile(metadata: BTreeMap<String, String>, tile_summary: TileSummary) -> Self {
+        Self {
+            metadata,
+            overall: MbtilesStats {
+                tile_count: 0,
+                total_bytes: 0,
+                max_bytes: 0,
+                avg_bytes: 0,
+            },
+            by_zoom: Vec::new(),
+            empty_tiles: 0,
+            empty_ratio: 0.0,
+            over_limit_tiles: 0,
+            sampled: false,
+            sample_total_tiles: 0,
+            sample_used_tiles: 0,
+            histogram: Vec::new(),
+            histograms_by_zoom: Vec::new(),
+            file_layers: Vec::new(),
+            top_tiles: Vec::new(),
+            bucket_count: None,
+            bucket_tiles: Vec::new(),
+            tile_summary: Some(tile_summary),
+            recommended_buckets: Vec::new(),
+            top_tile_summaries: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimplifyStats {
     pub feature_count: u64,

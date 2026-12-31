@@ -1189,9 +1189,9 @@ fn inspect_tile(
     file: &File,
     header: &Header,
     entries: Vec<Entry>,
-    options: &InspectOptions,
+    coord: TileCoord,
+    layers_filter: &[String],
 ) -> Result<TileSummary> {
-    let coord = options.tile.context("tile summary requires coordinates")?;
     let (_, data) = read_target_tile(file, header, entries, coord)?;
     let payload = decode_tile_payload_pmtiles(&data, header.tile_compression)?;
     let mut map = BTreeMap::new();
@@ -1206,7 +1206,7 @@ fn inspect_tile(
     let mut values = HashSet::new();
     let mut layers = Vec::new();
     for (name, layer) in map {
-        if !options.layers.is_empty() && !options.layers.contains(&name) {
+        if !layers_filter.is_empty() && !layers_filter.contains(&name) {
             continue;
         }
         let mut property_keys: Vec<_> = layer.property_keys.into_iter().collect();
@@ -1242,6 +1242,24 @@ pub fn inspect_pmtiles_with_options(
     options: &InspectOptions,
 ) -> Result<MbtilesReport> {
     inspect_pmtiles_with_counts(path, options, CountOptions::default())
+}
+
+/// Read the metadata and one tile's summary without scanning the archive.
+/// The archive-wide statistics in the report are left empty.
+pub fn inspect_pmtiles_tile(
+    path: &Path,
+    coord: TileCoord,
+    layers: &[String],
+) -> Result<MbtilesReport> {
+    ensure_pmtiles_path(path)?;
+    let file = File::open(path)
+        .with_context(|| format!("failed to open input pmtiles: {}", path.display()))?;
+    let header = read_header(&file).context("read header")?;
+    let metadata = read_metadata_section(&file, &header)?;
+    let root = read_directory_section(&file, &header, header.root_offset, header.root_length)
+        .context("read root directory")?;
+    let summary = inspect_tile(&file, &header, root, coord, layers)?;
+    Ok(MbtilesReport::for_tile(metadata, summary))
 }
 
 pub fn inspect_pmtiles_with_counts(
@@ -1523,7 +1541,10 @@ pub fn inspect_pmtiles_with_counts(
         bucket_tiles,
         tile_summary: options
             .summary
-            .then(|| inspect_tile(&file, &header, root_entries, options))
+            .then(|| {
+                let coord = options.tile.context("tile summary requires coordinates")?;
+                inspect_tile(&file, &header, root_entries, coord, &options.layers)
+            })
             .transpose()?,
         recommended_buckets,
         top_tile_summaries: Vec::new(),

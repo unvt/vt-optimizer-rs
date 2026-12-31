@@ -293,6 +293,70 @@ fn compare_aligns_runs_across_zoom_and_leaf_boundaries() {
 }
 
 #[test]
+fn compare_swap_exchanges_sides_and_negates_changes() {
+    use mlt_core::{
+        TileLayer,
+        encoder::{EncoderConfig, Profile},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    for (file, start, run, n) in [(&a, 0, 4, 1), (&b, 2, 3, 3)] {
+        let mut layer = TileLayer::builder("roads", 256).unwrap();
+        for y in 1..=n {
+            layer
+                .feature(geo_types::LineString::from(vec![(1, y), (4, y + 4)]).into())
+                .finish()
+                .unwrap();
+        }
+        let bytes = layer
+            .finish()
+            .encode(EncoderConfig::from_profile(Profile::FastEncoding))
+            .unwrap();
+        archive(file, start, run, &bytes, start == 0);
+    }
+    let args = ["--include-layer-list", "--parts", "--length"];
+    let ab = compare(&a, &b, &args);
+    let ba = compare(&b, &a, &args);
+    assert_eq!(ab["only_a_examples"], ba["only_b_examples"]);
+    assert_eq!(ab["only_b_examples"], ba["only_a_examples"]);
+    let swapped = |x: &Value, y: &Value, fields: &[&str]| {
+        for field in fields {
+            let a = format!("{field}_a");
+            let b = format!("{field}_b");
+            assert!(x[&a].is_number() && x[&b].is_number());
+            assert_eq!(x[&a], y[&b]);
+            assert_eq!(x[&b], y[&a]);
+        }
+    };
+    for (x, y) in [
+        (&ab["total"], &ba["total"]),
+        (&ab["by_zoom"]["0"], &ba["by_zoom"]["0"]),
+        (&ab["by_zoom"]["1"], &ba["by_zoom"]["1"]),
+    ] {
+        swapped(x, y, &["tiles", "only", "bytes"]);
+        assert_eq!(x["common"], y["common"]);
+    }
+    swapped(
+        &ab["layers"]["roads"],
+        &ba["layers"]["roads"],
+        &["features", "vertices", "parts", "line_length_px"],
+    );
+    let changes = ab["largest_changes"].as_array().unwrap();
+    let reverse = ba["largest_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes.len(), reverse.len());
+    for (x, y) in changes.iter().zip(reverse) {
+        assert_eq!(x["tile"], y["tile"]);
+        swapped(x, y, &["bytes"]);
+        let delta = x["bytes_b"].as_i64().unwrap() - x["bytes_a"].as_i64().unwrap();
+        assert_ne!(delta, 0);
+        assert_eq!(x["delta_bytes"], delta);
+        assert_eq!(y["delta_bytes"], -delta);
+    }
+}
+
+#[test]
 fn compare_mlt_counts_features_and_vertices_per_address() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.pmtiles");

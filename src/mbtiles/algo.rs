@@ -7,6 +7,24 @@ use mvt::{GeomData, GeomEncoder, GeomType};
 use crate::mbtiles::stats::HistogramBucket;
 use crate::mbtiles::types::SampleSpec;
 
+// Keep the requested number of buckets even for constant-size inputs.
+// Trailing empty buckets extend beyond the largest observed tile.
+pub(crate) fn bucket_bounds(
+    min: u64,
+    max: u64,
+    width: u64,
+    index: usize,
+    buckets: usize,
+) -> (u64, u64) {
+    let start = min.saturating_add(width.saturating_mul(index as u64));
+    let end = if index + 1 == buckets {
+        max.max(start)
+    } else {
+        start.saturating_add(width - 1)
+    };
+    (start, end)
+}
+
 pub fn histogram_bucket_index(
     value: u64,
     min_len: Option<u64>,
@@ -22,7 +40,7 @@ pub fn histogram_bucket_index(
         return None;
     }
     let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+    let bucket_size = range.div_ceil(buckets as u64);
     let mut bucket = ((value.saturating_sub(min_len)) / bucket_size) as usize;
     if bucket >= buckets {
         bucket = buckets - 1;
@@ -455,7 +473,7 @@ pub fn build_histogram_from_sizes(
     }
 
     let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+    let bucket_size = range.div_ceil(buckets as u64);
     let mut counts = vec![0u64; buckets];
     let mut bytes = vec![0u64; buckets];
 
@@ -474,12 +492,8 @@ pub fn build_histogram_from_sizes(
     let limit_threshold = (max_tile_bytes as f64) * 0.9;
 
     for i in 0..buckets {
-        let b_min = min_len + bucket_size * i as u64;
-        let b_max = if i + 1 == buckets {
-            max_len
-        } else {
-            (min_len + bucket_size * (i as u64 + 1)).saturating_sub(1)
-        };
+        let (b_min, b_max) =
+            crate::mbtiles::algo::bucket_bounds(min_len, max_len, bucket_size, i, buckets);
         accum_count += counts[i];
         accum_bytes += bytes[i];
         let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
@@ -521,4 +535,84 @@ pub fn build_histogram_from_sizes(
         });
     }
     result
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    fn point(x: f64, y: f64) -> Coord<f64> {
+        Coord { x, y }
+    }
+
+    #[test]
+    fn squared_distances_project_onto_the_finite_segment() {
+        let a = point(2., 3.);
+        let b = point(8., 11.);
+        assert_eq!(get_sq_dist(a, b), 100.);
+        for (p, expected) in [
+            (point(1., 10.), 25.),
+            (point(-1., -1.), 25.),
+            (point(11., 15.), 25.),
+            (a, 0.),
+            (b, 0.),
+        ] {
+            for (start, end) in [(a, b), (b, a)] {
+                let d = get_sq_seg_dist(p, start, end);
+                assert!((d - expected).abs() < 1e-10, "{p:?}: {d}");
+            }
+        }
+        assert_eq!(get_sq_seg_dist(a, b, b), 100.);
+        assert_eq!(get_sq_seg_dist(point(5., 7.), a, point(2., 11.)), 9.);
+        assert_eq!(get_sq_seg_dist(point(5., 7.), a, point(8., 3.)), 16.);
+    }
+
+    #[test]
+    fn simplification_threshold_is_strict_and_preserves_endpoints() {
+        let a = point(3., 4.);
+        let b = point(6., 8.);
+        let c = point(13., 4.);
+        assert_eq!(simplify_radial_dist(&[a, b, c], 25.), [a, c]);
+        assert_eq!(simplify_radial_dist(&[a, b, c], 24.), [a, b, c]);
+        assert_eq!(simplify_line(&[a, b, c], 4.), [a, c]);
+        assert_eq!(simplify_line(&[a, b, c], 3.9), [a, b, c]);
+        assert_eq!(simplify_line(&[a, b], 100.), [a, b]);
+        assert_eq!(simplify_line(&[a, a, a], 1.), [a, a, a]);
+        let closed = [a, point(5., 4.), point(13., 4.), a];
+        assert_eq!(simplify_line(&closed, 100.), closed);
+        let zig = [
+            a,
+            point(4., 8.),
+            point(5., 4.),
+            point(6., 14.),
+            point(7., 4.),
+            point(8., 8.),
+            c,
+        ];
+        assert_eq!(simplify_douglas_peucker(&zig, 0.01), zig);
+    }
+
+    #[test]
+    fn translated_area_guard_rejects_collapsed_ring() {
+        for (x, y) in [(100, -90), (-200, 30), (0, 0)] {
+            let ring = LineString::from(vec![
+                (x, y),
+                (x + 10, y + 1),
+                (x + 20, y),
+                (x + 10, y),
+                (x, y),
+            ]);
+            assert_eq!(simplify_ring(&ring.0, 2.), ring.0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn simplification_reduces_a_ring_to_a_triangle_without_opening_it() {
+    let line = LineString::from(vec![(20, 30), (25, 30), (30, 30), (20, 40), (20, 30)]);
+    let triangle = LineString::from(vec![(20, 30), (30, 30), (20, 40), (20, 30)]);
+    assert_eq!(simplify_ring(&line.0, 1.), triangle.0);
+    let line = LineString::from(vec![(4, 4), (6, 4), (12, 4)]);
+    assert_eq!(simplify_line(&line.0, 3.), [line.0[0], line.0[2]]);
 }

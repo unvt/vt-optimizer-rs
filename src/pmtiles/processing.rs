@@ -206,28 +206,20 @@ pub fn read_metadata_section(mut file: &File, header: &Header) -> Result<BTreeMa
 }
 
 pub fn decode_internal_bytes(data: Vec<u8>, internal_compression: u8) -> Result<Vec<u8>> {
-    if data.starts_with(&[0x1f, 0x8b]) {
+    // Legacy writers sometimes labeled gzip as uncompressed. A directory
+    // with 31 entries and first ID 139 also begins with the gzip magic.
+    if internal_compression <= 2 && data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = GzDecoder::new(data.as_slice());
         let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .context("decode gzip metadata")?;
-        return Ok(decoded);
+        match decoder.read_to_end(&mut decoded) {
+            Ok(_) => return Ok(decoded),
+            Err(_) if internal_compression <= 1 => return Ok(data),
+            Err(err) => return Err(err).context("decode gzip metadata"),
+        }
     }
 
     match internal_compression {
-        0 => Ok(data),
-        1 => {
-            if !data.starts_with(&[0x1f, 0x8b]) {
-                return Ok(data);
-            }
-            let mut decoder = GzDecoder::new(data.as_slice());
-            let mut decoded = Vec::new();
-            decoder
-                .read_to_end(&mut decoded)
-                .context("decode gzip metadata")?;
-            Ok(decoded)
-        }
+        0 | 1 => Ok(data),
         2 | 3 => {
             let mut decoder = Decompressor::new(data.as_slice(), 4096);
             let mut decoded = Vec::new();
@@ -541,7 +533,7 @@ pub fn build_histogram_from_entries(
         return Ok(Vec::new());
     }
     let range = (max_len - min_len).max(1);
-    let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+    let bucket_size = range.div_ceil(buckets as u64);
     let mut counts = vec![0u64; buckets];
     let mut bytes = vec![0u64; buckets];
 
@@ -585,12 +577,8 @@ pub fn build_histogram_from_entries(
     let limit_threshold = (max_tile_bytes as f64) * 0.9;
 
     for i in 0..buckets {
-        let b_min = min_len + bucket_size * i as u64;
-        let b_max = if i + 1 == buckets {
-            max_len
-        } else {
-            (min_len + bucket_size * (i as u64 + 1)).saturating_sub(1)
-        };
+        let (b_min, b_max) =
+            crate::mbtiles::algo::bucket_bounds(min_len, max_len, bucket_size, i, buckets);
         accum_count += counts[i];
         accum_bytes += bytes[i];
         let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
@@ -667,7 +655,7 @@ pub fn build_zoom_histograms_from_entries(
             continue;
         }
         let range = (max_len - min_len).max(1);
-        let bucket_size = ((range as f64) / buckets as f64).ceil() as u64;
+        let bucket_size = range.div_ceil(buckets as u64);
         accums.insert(
             *zoom,
             ZoomAccum {
@@ -729,12 +717,13 @@ pub fn build_zoom_histograms_from_entries(
         let mut accum_count = 0u64;
         let mut accum_bytes = 0u64;
         for i in 0..buckets {
-            let b_min = accum.min_len + accum.bucket_size * i as u64;
-            let b_max = if i + 1 == buckets {
-                accum.max_len
-            } else {
-                (accum.min_len + accum.bucket_size * (i as u64 + 1)).saturating_sub(1)
-            };
+            let (b_min, b_max) = crate::mbtiles::algo::bucket_bounds(
+                accum.min_len,
+                accum.max_len,
+                accum.bucket_size,
+                i,
+                buckets,
+            );
             accum_count += accum.counts[i];
             accum_bytes += accum.bytes[i];
             let running_avg = accum_bytes.checked_div(accum_count).unwrap_or_default();
@@ -1717,7 +1706,7 @@ pub fn mbtiles_to_pmtiles(input: &Path, output: &Path) -> Result<()> {
     ensure_pmtiles_path(output)?;
     crate::format::ensure_distinct_output(input, output)?;
 
-    let conn = Connection::open(input)
+    let conn = crate::mbtiles::open_readonly_mbtiles(input)
         .with_context(|| format!("failed to open input mbtiles: {}", input.display()))?;
 
     let mut stmt = conn
@@ -1828,19 +1817,7 @@ pub fn pmtiles_to_mbtiles(input: &Path, output: &Path) -> Result<()> {
     let staged = crate::archive_output::stage(output)?;
     let mut output_conn = Connection::open(&staged)
         .with_context(|| format!("failed to open output mbtiles: {}", output.display()))?;
-    output_conn
-        .execute_batch(
-            "
-            CREATE TABLE metadata (name TEXT, value TEXT);
-            CREATE TABLE tiles (
-                zoom_level INTEGER,
-                tile_column INTEGER,
-                tile_row INTEGER,
-                tile_data BLOB
-            );
-            ",
-        )
-        .context("create output schema")?;
+    crate::mbtiles::create_flat_schema(&output_conn)?;
 
     let tx = output_conn
         .transaction()

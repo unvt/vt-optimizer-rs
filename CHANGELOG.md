@@ -8,6 +8,15 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+- Reject overlong and overflowing varints in PMTiles directories and MLT layer prefixes instead of panicking or wrapping.
+- Preserve valid uncompressed PMTiles directories beginning with the gzip signature.
+- Stabilize MVT property order across repeated optimization.
+- Support unsigned 64-bit layer statistics in SQLite and report counter overflow.
+- Reject duplicate MBTiles output coordinates, preserve shared images in normalized copies and avoid creating missing source databases.
+- Handle extreme and shadowed SQLite row IDs during pruning and stop workers on pipeline errors.
+- Keep histogram bounds ordered for empty trailing buckets.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

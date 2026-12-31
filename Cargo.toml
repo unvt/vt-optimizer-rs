@@ -50,6 +50,7 @@ crossbeam-channel = "0.5"
 rayon = "1"
 
 [dev-dependencies]
+proptest = "1"
 
 [lib]
 name = "vt_optimizer"

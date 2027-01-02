@@ -252,6 +252,151 @@ fn top_tiles_orders_signed_deltas_and_separates_zero_from_missing() {
     }
 }
 
+#[test]
+fn compare_content_classifies_identical_same_decompressed_and_different() {
+    use vt_optimizer::pmtiles::{
+        Entry, build_header, encode_directory, encode_tile_payload_pmtiles, write_header,
+    };
+
+    fn make_tile(kind: &[u8]) -> Vec<u8> {
+        let field = |n: u8, b: &[u8]| -> Vec<u8> {
+            let mut out = vec![(n << 3) | 2, b.len() as u8];
+            out.extend_from_slice(b);
+            out
+        };
+        let feature = [0x12u8, 2, 0, 0, 0x18, 1, 0x22, 3, 9, 50, 34];
+        let mut layer = field(1, b"landuse");
+        layer.extend(field(2, &feature));
+        layer.extend(field(3, b"class"));
+        layer.extend(field(4, &field(1, kind)));
+        layer.extend([0x28, 0x80, 0x20, 0x78, 0x02]);
+        field(3, &layer)
+    }
+
+    fn write_archive(path: &std::path::Path, compression: u8, tiles: &[(u64, Vec<u8>)]) {
+        let mut entries = Vec::new();
+        let mut data = Vec::new();
+        for (tile_id, raw) in tiles {
+            let stored = encode_tile_payload_pmtiles(raw, compression).unwrap();
+            entries.push(Entry {
+                tile_id: *tile_id,
+                run_length: 1,
+                offset: data.len() as u64,
+                length: stored.len() as u32,
+            });
+            data.extend(stored);
+        }
+        let root = encode_directory(&entries).unwrap();
+        let mut h = build_header(
+            root.len() as u64,
+            data.len() as u64,
+            entries.len() as u64,
+            0,
+            1,
+        );
+        h.tile_type = 1;
+        h.tile_compression = compression;
+        h.n_addressed_tiles = entries.len() as u64;
+        let mut f = File::create(path).unwrap();
+        write_header(&f, &h).unwrap();
+        f.write_all(&root).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.pmtiles");
+    let b = dir.path().join("b.pmtiles");
+    let c = dir.path().join("c_gzip.pmtiles");
+    let same = make_tile(b"park");
+    let diff = make_tile(b"wood");
+    write_archive(
+        &a,
+        1,
+        &[(0, same.clone()), (1, same.clone()), (2, same.clone())],
+    );
+    write_archive(&b, 1, &[(0, same.clone()), (1, diff.clone())]);
+    write_archive(&c, 2, &[(0, same.clone()), (1, same.clone())]);
+
+    // Default compare omits content field.
+    let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("compare")
+        .arg(&a)
+        .arg(&b)
+        .args(["--report-format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let plain: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(plain.get("content").is_none());
+
+    // Equal size, different bytes: identical vs different.
+    let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("compare")
+        .arg(&a)
+        .arg(&b)
+        .args(["--content", "--report-format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["content"]["total"]["identical"], 1);
+    assert_eq!(r["content"]["total"]["same_decompressed"], 0);
+    assert_eq!(r["content"]["total"]["different"], 1);
+    assert_eq!(r["content"]["by_zoom"]["0"]["identical"], 1);
+    assert_eq!(r["content"]["by_zoom"]["1"]["different"], 1);
+    assert_eq!(
+        r["content"]["different_examples"],
+        serde_json::json!(["1/0/0"])
+    );
+
+    // Different compression, identical decompressed bytes.
+    let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("compare")
+        .arg(&a)
+        .arg(&c)
+        .args(["--content", "--zoom", "1", "--report-format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["content"]["total"]["identical"], 0);
+    assert_eq!(r["content"]["total"]["same_decompressed"], 1);
+    assert_eq!(r["content"]["total"]["different"], 0);
+
+    // --tile works with --content.
+    let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("compare")
+        .arg(&a)
+        .arg(&b)
+        .args(["--content", "--tile", "1/0/0", "--report-format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["content"]["total"]["different"], 1);
+    assert_eq!(
+        r["content"]["different_examples"],
+        serde_json::json!(["1/0/0"])
+    );
+
+    // Text output prints counts and example coordinates.
+    let out = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
+        .arg("compare")
+        .arg(&a)
+        .arg(&b)
+        .arg("--content")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Identical"));
+    assert!(text.contains("1/0/0"));
+}
+
 fn compare(a: &Path, b: &Path, args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_vt-optimizer"))
         .arg("compare")

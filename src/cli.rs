@@ -317,6 +317,9 @@ pub struct CompareArgs {
     /// Decode the selected MVT/MLT tiles to compare layer counts.
     #[arg(long)]
     pub include_layer_list: bool,
+    /// Compare stored and decompressed bytes for each common tile.
+    #[arg(long)]
+    pub content: bool,
     #[command(flatten)]
     pub counts: crate::counting::CountOptions,
     /// Maximum examples per category.

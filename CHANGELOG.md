@@ -8,6 +8,12 @@ The format is based on Keep a Changelog and adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+- Add `compare --content` to classify common tiles as `identical`, `same_decompressed`, or `different` by zoom and list up to `--topn` differing coordinates in text and JSON output.
+
+### Changed
+- `inspect` reads only the requested tile when the report shows nothing beyond its tile summary and the metadata, instead of scanning the whole archive. This covers the text output of `-z -x -y` and `--stats tile_summary`.
+
 ## [0.10.0] - 2027-01-01
 
 ### Fixed

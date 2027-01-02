@@ -77,6 +77,92 @@ struct Change {
     bytes_b: u32,
     delta_bytes: i64,
 }
+#[derive(Default, Serialize)]
+struct ContentCounts {
+    identical: u64,
+    same_decompressed: u64,
+    different: u64,
+}
+
+#[derive(Default, Serialize)]
+struct ContentReport {
+    total: ContentCounts,
+    by_zoom: BTreeMap<u8, ContentCounts>,
+    different_examples: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ContentMatch {
+    Identical,
+    SameDecompressed,
+    Different,
+}
+
+struct ContentItem {
+    raw_a: Vec<u8>,
+    raw_b: Vec<u8>,
+    zoom: u8,
+    ids: Range<u64>,
+}
+
+fn flush_content_batch(
+    batch: &mut Vec<ContentItem>,
+    comp_a: u8,
+    comp_b: u8,
+    topn: usize,
+    content: &mut ContentReport,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let items = std::mem::take(batch);
+    let results: Result<Vec<(u8, Range<u64>, ContentMatch)>> = items
+        .into_par_iter()
+        .map(|item| {
+            let status = if item.raw_a == item.raw_b {
+                ContentMatch::Identical
+            } else {
+                let first = xyz(item.ids.start);
+                let dec_a = decode_batch_tile(&item.raw_a, comp_a)
+                    .with_context(|| format!("decode A tile {first}"))?;
+                let dec_b = decode_batch_tile(&item.raw_b, comp_b)
+                    .with_context(|| format!("decode B tile {first}"))?;
+                if dec_a == dec_b {
+                    ContentMatch::SameDecompressed
+                } else {
+                    ContentMatch::Different
+                }
+            };
+            Ok((item.zoom, item.ids, status))
+        })
+        .collect();
+    for (zoom, ids, status) in results? {
+        let count = ids.end - ids.start;
+        let z = content.by_zoom.entry(zoom).or_default();
+        match status {
+            ContentMatch::Identical => {
+                content.total.identical += count;
+                z.identical += count;
+            }
+            ContentMatch::SameDecompressed => {
+                content.total.same_decompressed += count;
+                z.same_decompressed += count;
+            }
+            ContentMatch::Different => {
+                content.total.different += count;
+                z.different += count;
+                let remaining = topn.saturating_sub(content.different_examples.len());
+                if remaining > 0 {
+                    content
+                        .different_examples
+                        .extend(ids.take(remaining).map(xyz));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct Report {
     a: Archive,
@@ -87,6 +173,8 @@ struct Report {
     only_b_examples: Vec<String>,
     largest_changes: Vec<Change>,
     layers: Option<BTreeMap<String, Layer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<ContentReport>,
 }
 
 // The exclusive upper bound of z31 is (2^64 - 1) / 3.
@@ -173,19 +261,19 @@ impl Cursor {
         ))
     }
 
-    fn next_run(
+    fn next_run_entry(
         &mut self,
         range: &Range<u64>,
         layers: &mut Option<BTreeMap<String, Layer>>,
         is_a: bool,
-    ) -> Result<Option<(Range<u64>, u32)>> {
+    ) -> Result<Option<(Range<u64>, Entry)>> {
         let Some((ids, entry)) = self.next_entry(range)? else {
             return Ok(None);
         };
         if let Some(map) = layers {
             self.queue_layers(&entry, ids.end - ids.start, ids.start, map, is_a)?;
         }
-        Ok(Some((ids, entry.length)))
+        Ok(Some((ids, entry)))
     }
     fn next_entry(&mut self, range: &Range<u64>) -> Result<Option<(Range<u64>, Entry)>> {
         self.directory.next_entry(range, |entry| {
@@ -198,12 +286,8 @@ impl Cursor {
             Ok(leaf)
         })
     }
-    fn raw_tile(&mut self, e: &Entry) -> Result<Vec<u8>> {
+    fn raw_bytes(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let h = &self.header;
-        ensure!(
-            matches!(h.tile_type, 0 | 1 | 6),
-            "layer comparison requires MVT or MLT"
-        );
         let offset = h
             .data_offset
             .checked_add(e.offset)
@@ -223,6 +307,13 @@ impl Cursor {
             self.timing.bytes_read += data.len() as u64;
         }
         Ok(data)
+    }
+    fn raw_tile(&mut self, e: &Entry) -> Result<Vec<u8>> {
+        ensure!(
+            matches!(self.header.tile_type, 0 | 1 | 6),
+            "layer comparison requires MVT or MLT"
+        );
+        self.raw_bytes(e)
     }
     fn payload(&mut self, e: &Entry) -> Result<Vec<u8>> {
         let data = self.raw_tile(e)?;
@@ -347,7 +438,10 @@ fn compare(args: &CompareArgs) -> Result<Report> {
         largest_changes: vec![],
         layers: (args.include_layer_list || args.tile.is_some() || args.counts.enabled())
             .then(BTreeMap::new),
+        content: args.content.then(ContentReport::default),
     };
+    let mut content_batch: Vec<ContentItem> = Vec::new();
+    let mut content_budget = crate::pmtiles::BatchBytes::default();
     // Keep the smallest absolute change at the heap root. Prefer lower IDs on ties.
     let mut largest = BinaryHeap::new();
     let (mut a, mut b) = (None, None);
@@ -356,12 +450,12 @@ fn compare(args: &CompareArgs) -> Result<Report> {
     loop {
         if a.is_none() {
             a = left
-                .next_run(&selection, &mut report.layers, true)
+                .next_run_entry(&selection, &mut report.layers, true)
                 .context("read A")?;
         }
         if b.is_none() {
             b = right
-                .next_run(&selection, &mut report.layers, false)
+                .next_run_entry(&selection, &mut report.layers, false)
                 .context("read B")?;
         }
         let Some(start) = [&a, &b].into_iter().flatten().map(|(r, _)| r.start).min() else {
@@ -374,21 +468,43 @@ fn compare(args: &CompareArgs) -> Result<Report> {
         for (r, _) in [&a, &b].into_iter().flatten() {
             end = end.min(if r.start == start { r.end } else { r.start });
         }
-        let advance = |slot: &mut Option<(Range<u64>, u32)>| {
-            let (r, len) = slot.as_mut()?;
+        let advance = |slot: &mut Option<(Range<u64>, Entry)>| {
+            let (r, entry) = slot.as_mut()?;
             if r.start != start {
                 return None;
             }
-            let size = *len;
+            let out = entry.clone();
             r.start = end;
             if r.is_empty() {
                 *slot = None;
             }
-            Some(size)
+            Some(out)
         };
-        let (x, y) = (advance(&mut a), advance(&mut b));
+        let (ea, eb) = (advance(&mut a), advance(&mut b));
+        let (x, y) = (ea.as_ref().map(|e| e.length), eb.as_ref().map(|e| e.length));
         report.total.add(end - start, x, y);
         report.by_zoom.entry(z).or_default().add(end - start, x, y);
+        if let (Some(content), Some(ea), Some(eb)) = (&mut report.content, &ea, &eb) {
+            let raw_a = left.raw_bytes(ea).context("read A content")?;
+            let raw_b = right.raw_bytes(eb).context("read B content")?;
+            let batch_bytes = raw_a.len().saturating_add(raw_b.len());
+            content_batch.push(ContentItem {
+                raw_a,
+                raw_b,
+                zoom: z,
+                ids: start..end,
+            });
+            if content_budget.add(batch_bytes) || content_batch.len() >= PAR_BATCH_SIZE {
+                content_budget = Default::default();
+                flush_content_batch(
+                    &mut content_batch,
+                    left.header.tile_compression,
+                    right.header.tile_compression,
+                    args.topn,
+                    content,
+                )?;
+            }
+        }
         match (x, y) {
             (Some(x), Some(y)) if x != y => {
                 for id in (start..end).take(args.topn) {
@@ -412,6 +528,15 @@ fn compare(args: &CompareArgs) -> Result<Report> {
                 examples.extend((start..end).take(args.topn - examples.len()).map(xyz));
             }
         }
+    }
+    if let Some(content) = &mut report.content {
+        flush_content_batch(
+            &mut content_batch,
+            left.header.tile_compression,
+            right.header.tile_compression,
+            args.topn,
+            content,
+        )?;
     }
     if let Some(map) = &mut report.layers {
         left.flush_layers(map, true).context("read A")?;
@@ -515,6 +640,32 @@ pub fn run(args: CompareArgs) -> Result<()> {
             println!(
                 "{:<22} {:>10} -> {:>10} ({:+})",
                 c.tile, c.bytes_a, c.bytes_b, c.delta_bytes
+            );
+        }
+    }
+    if let Some(content) = r.content {
+        println!("\nCommon tile content");
+        println!(
+            "{:>5} {:>12} {:>18} {:>12}",
+            "Zoom", "Identical", "Same decompressed", "Different"
+        );
+        for (z, c) in &content.by_zoom {
+            println!(
+                "{z:>5} {:>12} {:>18} {:>12}",
+                c.identical, c.same_decompressed, c.different
+            );
+        }
+        println!(
+            "{:>5} {:>12} {:>18} {:>12}",
+            "Total",
+            content.total.identical,
+            content.total.same_decompressed,
+            content.total.different
+        );
+        if !content.different_examples.is_empty() {
+            println!(
+                "Different (examples): {}",
+                content.different_examples.join(", ")
             );
         }
     }

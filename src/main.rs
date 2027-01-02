@@ -293,6 +293,40 @@ fn init_tracing(level: &str) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+/// Whether the report shows nothing beyond the requested tile and the metadata,
+/// so that the archive does not have to be scanned.
+fn shows_only_requested_tile(
+    args: &vt_optimizer::cli::InspectArgs,
+    output: ReportFormat,
+    filter: &vt_optimizer::output::StatsFilter,
+) -> bool {
+    use vt_optimizer::output::StatsSection as Section;
+    let recommendations = args.recommend
+        && (filter.includes(Section::Recommendations)
+            || filter.includes(Section::TopTileSummaries));
+    let bucket = args.bucket.is_some()
+        && (filter.includes(Section::Bucket)
+            || (args.list_tiles && filter.includes(Section::BucketTiles)));
+    if recommendations || bucket {
+        return false;
+    }
+    // Text output hides the remaining sections when -x/-y are given.
+    if output == ReportFormat::Text && args.x.is_some() && args.y.is_some() {
+        return true;
+    }
+    let layers = args.include_layer_list && filter.includes(Section::Layers);
+    !layers
+        && ![
+            Section::Summary,
+            Section::Zoom,
+            Section::Histogram,
+            Section::HistogramByZoom,
+            Section::TopTiles,
+        ]
+        .into_iter()
+        .any(|section| filter.includes(section))
+}
+
 fn run_inspect(mut args: vt_optimizer::cli::InspectArgs) -> Result<()> {
     args.include_layer_list |= args.counts.enabled();
     let output = resolve_output_format(args.output, args.ndjson_compact);
@@ -378,11 +412,18 @@ fn run_inspect(mut args: vt_optimizer::cli::InspectArgs) -> Result<()> {
     };
     let input_format = vt_optimizer::format::TileFormat::from_extension(&args.input)
         .ok_or_else(|| anyhow::anyhow!("cannot infer input format from path"))?;
-    let report = match input_format {
-        vt_optimizer::format::TileFormat::Mbtiles => {
+    let single_tile = tile.filter(|_| shows_only_requested_tile(&args, output, &stats_filter));
+    let report = match (input_format, single_tile) {
+        (vt_optimizer::format::TileFormat::Mbtiles, Some(coord)) => {
+            vt_optimizer::mbtiles::inspect_mbtiles_tile(&args.input, coord, &options.layers)?
+        }
+        (vt_optimizer::format::TileFormat::Pmtiles, Some(coord)) => {
+            vt_optimizer::pmtiles::inspect_pmtiles_tile(&args.input, coord, &options.layers)?
+        }
+        (vt_optimizer::format::TileFormat::Mbtiles, None) => {
             vt_optimizer::mbtiles::inspect_mbtiles_with_counts(&args.input, options, args.counts)?
         }
-        vt_optimizer::format::TileFormat::Pmtiles => {
+        (vt_optimizer::format::TileFormat::Pmtiles, None) => {
             vt_optimizer::pmtiles::inspect_pmtiles_with_counts(&args.input, &options, args.counts)?
         }
     };

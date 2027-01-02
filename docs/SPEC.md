@@ -105,6 +105,7 @@ MVT の属性を再構築する際はキー名順で書き出す。同じスタ�
 * `inspect`、`compare`、`layer-stats`、`optimize`、`simplify` は PMTiles v3 の `tile_type = 0x06` を MapLibre Tile（MLT）として読み取る。対応するレイヤータグは `0x01`。未対応のタグや破損データはデコード時にエラーを返す。
 * `--include-layer-list` は選択されたタイルの地物数・頂点数を合算し、属性名と属性値はレイヤーごとに重複を除く。MLT の欠損値は除外し、共有辞書の属性名は接頭辞と接尾辞を連結する。
 * PMTiles の `--tile z/x/y --summary` は XYZ 座標で MVT / MLT の単一タイルを集計する。`--layers` で指定した場合は合計も対象レイヤーに限定する。
+* `inspect` の出力が単一タイルの集計とメタデータだけになる場合（`-z -x -y` の text 出力、`--stats tile_summary` など）、PMTiles と MBTiles のどちらでもアーカイブ全体を走査せず、対象タイルだけを読む。アーカイブ全体の統計を含む出力（`--stats` で絞らない JSON / NDJSON など）では従来どおり走査する。
 * MLT は PMTiles v3 の入出力に対応する。MBTiles 内の MLT、MVT との相互変換は対象外。
 
 
@@ -271,6 +272,7 @@ style 解釈はユーザーが選べる：
 * `--topn N` は片方だけにある座標の例と、共通座標のサイズ差の絶対値上位を各 N 件まで表示する（既定 10、0 で省略）。
 * `--zoom Z` と `--tile Z/X/Y` は排他的。対象を限定してもファイルサイズは全体を示す。
 * `--include-layer-list` または `--tile` で MLT / MVT をデコードし、各入力で選択された全座標の地物数と頂点数をレイヤー名ごとに比較する。属性や形状の同一性は判定しない。
+* `--content` は共通座標のタイル本体を読み、格納バイト一致（`identical`）、解凍後バイト一致（`same_decompressed`）、不一致（`different`）をズーム別に集計し、不一致座標を `--topn` 件まで表示する。JSON では `content` に格納する（未指定時は省略）。`--zoom` および `--tile` と併用できる。
 * `--report-format text|json`（既定 text）。差があっても比較成功時は終了コード 0 とする。
 
 ### 4.8 layer-stats
